@@ -7,8 +7,8 @@ function Format-BoardElapsed([int]$Minutes,[switch]$Stale) {
     "$esc[36m$elapsed$esc[0m"
 }
 
-function Format-BoardModel([string]$Model,[string]$Effort) {
-    $esc=[char]27
+function Format-BoardModel([string]$Model,[string]$Effort,[string]$Kind) {
+    $esc=[char]27; $reset="$esc[0m"; $muted="$esc[90m"
     $Model=($Model -replace '[\x00-\x1f\x7f-\x9f]',' ').Trim()
     $Effort=($Effort -replace '[\x00-\x1f\x7f-\x9f]',' ').Trim()
     if($Model -match '\s+\((low|medium|high|xhigh|max|ultra)\)$'){
@@ -16,9 +16,23 @@ function Format-BoardModel([string]$Model,[string]$Effort) {
         $Model=$Model.Substring(0,$Model.Length-$Matches[0].Length)
     }
     $Model=$Model -replace '^(Claude\s+|Gemini\s+\d+(?:\.\d+)?\s+)',''
-    if(!$Model -or $Model -eq '?'){ return "$esc[90m—$esc[0m" }
-    $detail="$esc[36m$Model$esc[0m"
-    if($Effort){ $detail+=" $esc[90m· $($Effort.ToLowerInvariant())$esc[0m" }
+    if(!$Model -or $Model -eq '?'){ return "$muted—$reset" }
+    $mColor=if($Model -match '(?i)(?:gpt-[\d.]+-)?sol\b'){"$esc[36m"}
+        elseif($Model -match '(?i)(?:gpt-[\d.]+-)?astra\b'){"$esc[35m"}
+        elseif($Model -match '(?i)Neon|gemini|agy' -or $Kind -eq 'agy'){"$esc[32m"}
+        else{"$esc[36m"}
+    $detail="$mColor$Model$reset"
+    if($Effort){
+        $ef=$Effort.ToLowerInvariant()
+        $efColor=switch($ef){
+            'high'  {"$esc[33m"}
+            'xhigh' {"$esc[31m"}
+            'max'   {"$esc[31m"}
+            'ultra' {"$esc[31m"}
+            default {$muted}
+        }
+        $detail+=" $efColor$ef$reset"
+    }
     $detail
 }
 
@@ -38,7 +52,17 @@ function Get-BoardCardTitle([string]$LogRoot, [string]$Card, [string]$Fallback) 
     if (-not $Card) { return $Fallback }
     $path = Join-Path $LogRoot "card-$Card.md"
     if (Test-Path -LiteralPath $path -PathType Leaf) {
-        $first = Get-Content -LiteralPath $path -Encoding UTF8 -TotalCount 1 -ErrorAction SilentlyContinue
+        $header = @(Get-Content -LiteralPath $path -Encoding UTF8 -TotalCount 2 -ErrorAction SilentlyContinue)
+        $first = $header[0]
+        if ($header.Count -ge 2 -and $first -match '^모델·강도·이유:' -and $header[1] -match '^작업실:') {
+            foreach ($line in (Get-Content -LiteralPath $path -Encoding UTF8 -ErrorAction SilentlyContinue | Select-Object -Skip 2)) {
+                if ($line -match '^#\s+' -or $line -match '^제목\s*:') {
+                    $title = ($line -replace '^제목\s*:\s*', '' -replace '^#\s*(?:카드(?:\s+[\w-]+)?\s*:\s*)?', '' -replace '\s*\(.*$', '').Trim()
+                    if ($title) { return $title }
+                }
+            }
+            return $Card
+        }
         if ($first) { return ($first -replace '^#\s*(?:카드(?:\s+[\w-]+)?\s*:\s*)?', '' -replace '\s*\(.*$', '').Trim() }
     }
     return $Card
@@ -79,19 +103,55 @@ function Resolve-BoardDevice($Source,$Labels,$Machines){
     if($Source.Name -and $Source.Name -ne [Environment]::MachineName){ return $Source.Name }
 }
 
+function Get-BoardDeclaredResult($Scope,$Job,[DateTime]$Started) {
+    if(!$Job.CardPath -or $Started -eq [DateTime]::MinValue){return}
+    $code=$Job.CardId
+    if($code -match '^([A-Za-z]+\d+[A-Za-z]?)(?:-|$)'){$code=$Matches[1]}
+    $roots=@($Scope.Roots.Keys | Where-Object {$Scope.Roots[$_] -eq $Scope.Session})
+    if($Scope.Session -eq $Scope.Work){$roots+=@($Scope.SharedLogRoot)}
+    $candidates=@(foreach($line in ((Read-BoardUsageText $Job.CardPath) -split '\r?\n')){
+        if($line -notmatch '^[ \t]*(?:-[ \t]*)?끝 조건[ \t]*:[ \t]*(.+)$'){continue}
+        foreach($match in [regex]::Matches($Matches[1],'(?i)([A-Z]:[\\/][^`"<>|\r\n]*?\.(?:md|txt|json|csv))(?=[\s`"'',;)\]]|$)')){
+            $path=ConvertTo-BoardPath $match.Groups[1].Value
+            $name=[IO.Path]::GetFileName($path)
+            if($name -notmatch ('(?i)^'+[regex]::Escape($code)+'(?:[-_.]|$)') -or $name -match '(?i)(?:^|[-_])(?:input|prompt|source)(?:[-_.]|$)'){continue}
+            $allowed=@($roots | Where-Object {$path.StartsWith((ConvertTo-BoardPath $_)+'\',[StringComparison]::OrdinalIgnoreCase)})
+            if(!$allowed.Count){continue}
+            $file=Get-Item -LiteralPath $path -ErrorAction SilentlyContinue
+            if($file -and !$file.PSIsContainer -and $file.Length -gt 0 -and $file.LastWriteTimeUtc -ge $Started.ToUniversalTime() -and $file.LastWriteTimeUtc -le [DateTime]::UtcNow.AddMinutes(1)){$file}
+        }
+    })
+    $candidates=@($candidates | Sort-Object FullName -Unique)
+    if($candidates.Count -eq 1){$candidates[0]}
+}
+
+function Get-BoardFailureReason($Job){
+    $paths=@((Join-Path $Job.Root "exec-$($Job.Card).err"),(Join-Path $Job.Root "exec-$($Job.Card).log.err"))
+    $text=(@($paths | ForEach-Object {Read-BoardUsageText $_ 16384}) -join "`n")
+    if($text -match '(?i)not inside a trusted directory|not a trusted directory|safe\.directory'){return '신뢰폴더'}
+    if($text -match '(?i)\bTLS\b|\bSSL\b|timed?\s*out|timeout|connection (?:reset|refused)|network (?:error|unreachable)'){return '네트워크'}
+    if($text -match '(?i)permission denied|access (?:is )?denied|unauthorized|forbidden|EACCES'){return '권한'}
+    '실패'
+}
+
 function Get-BoardWorkers([string]$LogRoot,[string]$ClaudeSessionsPath,$Scope) {
     if (!$Scope) { $Scope=New-BoardWorkerScope -LogRoot $LogRoot -Session 'work-herdr' -SharedLogRoot $LogRoot }
     $jobIndex=@(Get-BoardWorkerLogIndex $Scope)
-    $owned=@($jobIndex | Where-Object Session -eq $Scope.Session)
+    $owned=@($jobIndex | Where-Object Session -eq $Scope.Session | Group-Object Card | ForEach-Object {
+        $_.Group | Sort-Object @{Expression={if($_.Lifecycle){0}elseif($_.Root -eq $Scope.LogRoot){1}else{2}}},Root | Select-Object -First 1
+    })
     # A single process snapshot supplies counts, elapsed times and log correlation.
     $available=$true
     try { $processes = @(Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,Name,CommandLine,CreationDate -ErrorAction Stop) }
     catch { $processes=@(); $available=$false }
     $byId = @{}
-    foreach ($proc in $processes) { $byId[$proc.ProcessId] = $proc }
+    foreach ($proc in $processes) { $byId[[long]$proc.ProcessId] = $proc }
 
     $now = Get-Date
     $defaults = Get-BoardCodexDefaults
+    $activeJobs=@{}
+    $resultJobs=@{}
+    $observedJobs=@{}
     $active = @(foreach ($proc in $processes) {
         $command = $proc.CommandLine
         if (-not $command -or $proc.Name -notmatch '^(codex|claude|agy)\.exe$') { continue }
@@ -104,19 +164,19 @@ function Get-BoardWorkers([string]$LogRoot,[string]$ClaudeSessionsPath,$Scope) {
             'agy.exe'    { if ($flags -match '^(?:-p|--prompt|--headless|--background)(?:=|$)') { 'agy' } }
         }
         if (-not $owner) { continue }
-        $parent = $byId[$proc.ParentProcessId]
+        $parent = $byId[[long]$proc.ParentProcessId]
         if ($owner -eq 'claude' -and $parent.Name -eq $proc.Name -and
             $parent.CreationDate -le $proc.CreationDate -and $parent.CommandLine -match '\s--bg-pty-host(?:\s|$)') { continue }
 
         $session=$null
         if ($owner -eq 'claude' -and $ClaudeSessionsPath) {
-            $session=Read-BoardClaudeWorkerSession $ClaudeSessionsPath $proc.ProcessId
+            $session=Read-BoardClaudeWorkerSession $ClaudeSessionsPath $proc.ProcessId $proc.CreationDate
         }
         if ($owner -eq 'claude' -and $command -match '\s--bg-pty-host(?:\s|$)') {
             # A detached interactive session can retain a host process while idle.
             $child = $processes | Where-Object { $_.ParentProcessId -eq $proc.ProcessId -and $_.Name -eq $proc.Name } | Select-Object -First 1
             if ($child -and $ClaudeSessionsPath) {
-                $childSession=Read-BoardClaudeWorkerSession $ClaudeSessionsPath $child.ProcessId
+                $childSession=Read-BoardClaudeWorkerSession $ClaudeSessionsPath $child.ProcessId $child.CreationDate
                 if ($childSession) { $session=$childSession }
                 if ($session.kind -eq 'bg' -and $session.status -in 'idle','done','shell') { continue }
             }
@@ -124,28 +184,46 @@ function Get-BoardWorkers([string]$LogRoot,[string]$ClaudeSessionsPath,$Scope) {
 
         $card = ''
         $arguments = @()
+        $ancestorIds=@()
         $ancestor = $proc
         for ($depth = 0; $ancestor -and $depth -lt 5; $depth++) {
             $arguments += $ancestor.CommandLine
+            $ancestorIds+=$ancestor.ProcessId
             if (!$card -and $ancestor.CommandLine -match '(?:^|[/\\\s"''])(?:card-([\w-]+)\.md|exec-([\w-]+)\.(?:jsonl|log))(?=[\s"'';>]|$)') {
                 $card = $Matches[1] + $Matches[2]
             }
-            $parent = $byId[$ancestor.ParentProcessId]
+            $parent = $byId[[long]$ancestor.ParentProcessId]
             if ($parent -and $parent.CreationDate -gt $ancestor.CreationDate) { break }
             $ancestor = $parent
         }
         $launchRoom=Resolve-BoardRoom $Scope $session.herdr_session
         $cwd=if ($session.cwd) { $session.cwd } elseif ($proc.Cwd) { $proc.Cwd } else { Get-BoardLaunchCwd $flags }
         if (!$launchRoom) { $launchRoom=Find-BoardProjectSession $Scope.Rooms $cwd }
-        $candidates=@($jobIndex | Where-Object Card -eq $card)
         $argumentText=$arguments -join "`n"
         $windowsArguments=$argumentText.Replace('/','\')
+        # Prefer the wrapper's exact log path over a card reference embedded in
+        # the prompt (short IDs and retries intentionally share a card).
+        $logMatches=@($jobIndex | Where-Object {
+            $entry=$_
+            @($entry.Files | Where-Object { $windowsArguments -match ('(?i)(?<![\w\\:])'+[regex]::Escape($_.FullName.Replace('/','\'))+'(?=[\s`"'';>]|$)') }).Count -gt 0
+        })
+        if ($logMatches.Count -eq 1) { $card=$logMatches[0].Card }
+        $stateMatches=@($jobIndex | Where-Object {
+            $lifecycle=$_.Lifecycle
+            if(!$lifecycle -or [int]$lifecycle.wrapperPid -notin $ancestorIds){return $false}
+            $wrapper=$byId[[long]$lifecycle.wrapperPid]
+            $start=ConvertTo-BoardUsageDate $lifecycle.startedAt
+            $wrapper -and $wrapper.CreationDate -and [Math]::Abs(($wrapper.CreationDate-$start.LocalDateTime).TotalSeconds) -le 10
+        })
+        if($stateMatches.Count -eq 1){$card=$stateMatches[0].Card}
+        $candidates=@($jobIndex | Where-Object Card -eq $card)
         $direct=@($candidates | Where-Object {
             $paths=@($_.Files.FullName)+@($_.CardPath)
             $paths | Where-Object {
                 $_ -and $windowsArguments.IndexOf($_.Replace('/','\'),[StringComparison]::OrdinalIgnoreCase) -ge 0
             } | Select-Object -First 1
         })
+        if($stateMatches.Count -eq 1){$direct=@($stateMatches[0])}
         $candidateRooms=@($candidates.Session | Sort-Object -Unique)
         $tagged=$candidates | Where-Object Tag | Select-Object -First 1
         $room=if ($direct.Count -eq 1) { $direct[0].Session }
@@ -156,7 +234,11 @@ function Get-BoardWorkers([string]$LogRoot,[string]$ClaudeSessionsPath,$Scope) {
         else { $Scope.Work }
         if ($room -ne $Scope.Session) { continue }
         $job=if ($direct.Count -eq 1) { $direct[0] } else { $owned | Where-Object Card -eq $card | Select-Object -First 1 }
-        $cardRoot=if ($job) { $job.Root } else { $null }
+        if($job){$canonical=$owned | Where-Object Card -eq $job.Card | Select-Object -First 1; if($canonical){$job=$canonical}}
+        $cardRoot=if ($job) { $job.CardRoot } else { $null }
+        $jobKey=if ($job) { "$($job.Root)|$($job.Card)" } else { "pid|$($proc.ProcessId)" }
+        if ($activeJobs.ContainsKey($jobKey)) { continue }
+        $log=if ($job.EventLog) { $job.EventLog } else { $job.Files | Sort-Object LastWriteTime -Descending | Select-Object -First 1 }
 
         $model = $null
         $effort = $null
@@ -175,22 +257,99 @@ function Get-BoardWorkers([string]$LogRoot,[string]$ClaudeSessionsPath,$Scope) {
                 if ($Matches[1] -eq 'model') { $model = $Matches[2] } else { $effort = $Matches[2] }
             }
         }
+        $actualModel=$model; $actualEffort=$effort
+        if($job.Lifecycle){
+            if(!$model){$model=$job.Lifecycle.model}
+            if(!$effort){$effort=$job.Lifecycle.effort}
+        }
         if ($owner -eq 'codex') {
             if (!$model) { $model = $defaults.model }
             if (!$effort) { $effort = $defaults.model_reasoning_effort }
         }
+        # Edu Codex workers are launched through run-edu-exec.ps1 or with CODEX_HOME=~\.codex-edu in an ancestor command line.
+        $account=if ($owner -eq 'codex' -and $argumentText -match '(?i)run-edu-exec\.ps1|\.codex-edu') { 'edu' } else { $null }
+        if($job){
+            $observedJobs[$job.Card]=[pscustomobject]@{Model=$actualModel;Effort=$actualEffort;Pid=$proc.ProcessId;Device=(Get-BoardCardDevice $cardRoot $job.CardId $argumentText)}
+            $result=Get-BoardDeclaredResult $Scope $job $proc.CreationDate
+            if($result){$resultJobs[$job.Card]=[pscustomobject]@{File=$result;Started=$proc.CreationDate;Pid=$proc.ProcessId}}
+            if($result -or ($job.Lifecycle -and $job.Lifecycle.state -in 'done','failed','blocked')){continue}
+        }
+        $activeJobs[$jobKey]=$true
         [pscustomobject]@{
             Agent=$owner
+            Account=$account
             Model=$model
             Effort=$effort
             Card=$card
-            Title=$(if ($cardRoot) { Get-BoardCardTitle $cardRoot $card '백그라운드 작업' } elseif ($card) { $card } else { '백그라운드 작업' })
-            Device=(Get-BoardCardDevice $cardRoot $(if ($cardRoot) { $card }) $argumentText)
-            LogPath=$job.EventLog.FullName
-            Root=$cardRoot
+            Title=$(if ($cardRoot) { Get-BoardCardTitle $cardRoot $job.CardId '백그라운드 작업' } elseif ($card) { $card } else { '백그라운드 작업' })
+            Device=(Get-BoardCardDevice $cardRoot $(if ($cardRoot) { $job.CardId }) $argumentText)
+            LogPath=$log.FullName
+            LogKind=$(if($log){$log.Extension.TrimStart('.')}else{$null})
+            State='working'
+            Pid=$proc.ProcessId
+            Root=$job.Root
+            CardRoot=$cardRoot
             Minutes=[Math]::Max(0, [Math]::Floor(($now - $proc.CreationDate).TotalMinutes))
         }
     })
+
+    # Lifecycle metadata is local-only and its wrapper must still exist with
+    # the recorded creation time. A stale PID or remote machine is not liveness.
+    $active+=@(foreach ($job in $owned) {
+        $state=$job.Lifecycle
+        $key="$($job.Root)|$($job.Card)"
+        if (!$state -or $state.state -ne 'working' -or $activeJobs.ContainsKey($key)) { continue }
+        if($resultJobs.ContainsKey($job.Card)){continue}
+        $wrapper=$byId[[long]$state.wrapperPid]
+        $started=ConvertTo-BoardUsageDate $state.startedAt
+        if (!$wrapper -or !$wrapper.CreationDate -or [Math]::Abs(($wrapper.CreationDate-$started.LocalDateTime).TotalSeconds) -gt 10) { continue }
+        $result=Get-BoardDeclaredResult $Scope $job $started.LocalDateTime
+        if($result){$resultJobs[$job.Card]=[pscustomobject]@{File=$result;Started=$started.LocalDateTime;Pid=[int]$state.wrapperPid};continue}
+        $activeJobs[$key]=$true
+        $log=if($job.EventLog){$job.EventLog}else{$job.Files | Sort-Object LastWriteTime -Descending | Select-Object -First 1}
+        [pscustomobject]@{Agent='codex';Account=$null;Model=$state.model;Effort=$state.effort;Card=$job.Card;Title=(Get-BoardCardTitle $job.CardRoot $job.CardId $job.Card);Device=(Get-BoardCardDevice $job.CardRoot $job.CardId '');LogPath=$log.FullName;LogKind=$(if($log){$log.Extension.TrimStart('.')}else{$null});Root=$job.Root;CardRoot=$job.CardRoot;Minutes=[Math]::Max(0,[Math]::Floor(($now-$started.LocalDateTime).TotalMinutes));State='working';Pid=[int]$state.wrapperPid}
+    })
+
+    $finished=@(foreach($job in $owned){
+        if ((!$job.Files.Count -and !$job.Lifecycle) -or $activeJobs.ContainsKey("$($job.Root)|$($job.Card)")) { continue }
+        $log=if($job.EventLog){$job.EventLog}else{$job.Files | Sort-Object LastWriteTime -Descending | Select-Object -First 1}
+        $state=$job.Lifecycle
+        $completed=$null; $started=$null; $status='ended'; $estimated=$true
+        $detail='현재 프로세스 없음 · 종료 코드 미확인'
+        $reason=$null
+        $residual=$observedJobs[$job.Card]
+        if($state -and $state.state -in 'done','failed','blocked'){
+            $completed=ConvertTo-BoardUsageDate $state.finishedAt
+            $started=ConvertTo-BoardUsageDate $state.startedAt
+            $status=$state.state; $estimated=$false
+            $detail=if($status -eq 'done'){'종료 코드 0'}elseif($status -eq 'blocked'){'입력 필요'}else{'실행 실패 · 종료 코드 확인됨'}
+        }elseif($resultJobs.ContainsKey($job.Card)){
+            $result=$resultJobs[$job.Card]
+            $completed=[DateTimeOffset]$result.File.LastWriteTime
+            $started=[DateTimeOffset]$result.Started
+            $reason='결과'; $detail='결과 · 잔여 PID '+$result.Pid
+        }else{
+            # No process snapshot means absence cannot establish legacy exit.
+            if(!$available -or !$log){ continue }
+            $completed=[DateTimeOffset]$log.LastWriteTime
+            $started=[DateTimeOffset]$log.CreationTime
+            if($job.EventLog){
+                $lastTerminal=$null
+                foreach($line in ((Read-BoardUsageText $job.EventLog.FullName 65536) -split '\r?\n')){
+                    try{$event=ConvertFrom-Json -InputObject $line -ErrorAction Stop}catch{continue}
+                    if($event.type -eq 'turn.started'){ $lastTerminal=$null }
+                    if($event.type -in 'turn.completed','turn.failed'){ $lastTerminal=$event.type }
+                }
+                if($lastTerminal -eq 'turn.completed'){ $status='done'; $detail='완료 이벤트 확인 · 종료 코드 미확인' }
+                if($lastTerminal -eq 'turn.failed'){ $status='failed'; $detail='실패 이벤트 확인' }
+            }
+        }
+        if($status -eq 'failed'){$reason=Get-BoardFailureReason $job; $detail=$reason}
+        if($residual -and $reason -ne '결과'){$detail+=' · 잔여 PID '+$residual.Pid}
+        if(!$completed -or $completed -lt [DateTimeOffset]::Now.AddHours(-24) -or $completed -gt [DateTimeOffset]::Now.AddMinutes(1)){continue}
+        [pscustomobject]@{Card=$job.Card;Title=(Get-BoardCardTitle $job.CardRoot $job.CardId $job.Card);Agent='codex';State=$status;Model=$(if($residual.Model){$residual.Model}elseif($state.model){$state.model}else{'—'});Effort=$(if($residual.Effort){$residual.Effort}elseif($state.effort){$state.effort}else{'—'});Device=$(if($residual.Device){$residual.Device}else{Get-BoardCardDevice $job.CardRoot $job.CardId ''});Reason=$reason;ResidualPid=$(if($resultJobs.ContainsKey($job.Card)){$resultJobs[$job.Card].Pid}elseif($residual){$residual.Pid}else{$null});Minutes=[Math]::Max(0,[Math]::Floor(($completed-$started).TotalMinutes));MinutesEstimated=$estimated;CompletedAt=$completed;Detail=$detail;Root=$job.Root;CardRoot=$job.CardRoot;LogKind=$(if($log){$log.Extension.TrimStart('.')}else{$null});LogPath=$log.FullName}
+    })
+    $finished=@($finished | Sort-Object CompletedAt -Descending)
 
     $activeCards = @($active | Where-Object Card | ForEach-Object Card)
     $reviewLogs = @($owned | ForEach-Object Files |
@@ -209,16 +368,17 @@ function Get-BoardWorkers([string]$LogRoot,[string]$ClaudeSessionsPath,$Scope) {
         if ($stderr -and $stderr.LastWriteTime -gt $lastWrite) { $lastWrite = $stderr.LastWriteTime }
         # Some wrappers provide no card name. Defer a potential match while its process is alive.
         if ($active | Where-Object { $_.Agent -eq 'codex' -and -not $_.Card -and $now.AddMinutes(-($_.Minutes + 1)) -le $lastWrite }) { continue }
-        [pscustomobject]@{ Title=(Get-BoardCardTitle $jobRoot $card $card) }
+        $pendingJob=$owned | Where-Object { $_.Root -eq $jobRoot -and $_.Card -eq $card } | Select-Object -First 1
+        [pscustomobject]@{ Title=(Get-BoardCardTitle $pendingJob.CardRoot $pendingJob.CardId $card) }
     })
     $localOwners=@{}
     foreach ($entry in ($jobIndex | Where-Object Root -eq $Scope.LogRoot)) { $localOwners[$entry.Card]=$entry.Session }
-    [pscustomobject]@{ Active=$active; Pending=$pending; Jobs=$owned; LocalOwners=$localOwners; Available=$available }
+    [pscustomobject]@{ Active=$active; Finished=$finished; Pending=$pending; Jobs=$owned; LocalOwners=$localOwners; Available=$available }
 }
 
 function Test-BoardStale([string]$Root,[string]$Card,[DateTimeOffset]$Now){
     if(!$Card){ return $false }
-    $log=Get-Item -LiteralPath (Join-Path $Root "exec-$Card.jsonl") -ErrorAction SilentlyContinue
+    $log=@(foreach($extension in 'jsonl','log'){Get-Item -LiteralPath (Join-Path $Root "exec-$Card.$extension") -ErrorAction SilentlyContinue}) | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
     [bool]($log -and ($Now.UtcDateTime-$log.LastWriteTimeUtc).TotalMinutes -gt 10)
 }
 function Test-BoardReportedDone([string]$Root,[string]$Card,[string]$Title,[string]$OwnerKind,[string]$RoomKey,[int]$OwnerWorkingCount=1){
@@ -293,4 +453,66 @@ function Test-BoardReportedDone([string]$Root,[string]$Card,[string]$Title,[stri
 function Write-BoardFrame($Lines){
     $esc=[char]27
     [Console]::Write("$esc[H"+($Lines -join ("$esc[K"+[Environment]::NewLine))+"$esc[K$esc[J")
+}
+function Send-BoardBlockedAlerts([string]$LogRoot,$BlockedItems,[string]$HerdrCommand,[string[]]$HerdrArgs,[DateTimeOffset]$Now,[int]$WindowMinutes=10,[int]$MaxPerWindow=3){
+    if(!$LogRoot -or !$BlockedItems -or !@($BlockedItems).Count -or !$HerdrCommand){ return @() }
+    if((Test-Path -LiteralPath (Join-Path $PSScriptRoot 'STOP') -PathType Leaf) -or
+       (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $LogRoot) 'STOP') -PathType Leaf)){ return @() }
+    $statePath=Join-Path $LogRoot 'board-blocked-alerts.json'
+    $sentKeys=@{}
+    $recentAt=[Collections.Generic.List[string]]::new()
+    if(Test-Path -LiteralPath $statePath -PathType Leaf){
+        try{
+            $raw=Get-Content -LiteralPath $statePath -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
+            if($raw.sentKeys){
+                foreach($p in $raw.sentKeys.PSObject.Properties){ $sentKeys[$p.Name]=[string]$p.Value }
+            }
+            if($raw.recentAt){
+                foreach($ts in @($raw.recentAt)){
+                    $parsed=ConvertTo-BoardUsageDate ([string]$ts)
+                    if($parsed -and $parsed -ge $Now.AddMinutes(-$WindowMinutes) -and $parsed -le $Now.AddMinutes(1)){
+                        $recentAt.Add($parsed.ToString('o'))
+                    }
+                }
+            }
+        }catch{}
+    }
+    $dispatched=[Collections.Generic.List[string]]::new()
+    $dirty=$false
+    foreach($item in @($BlockedItems)){
+        if(!$item -or !$item.AlertKey){ continue }
+        if($item.Kind -eq 'claude'){ continue }
+        if($sentKeys.ContainsKey($item.AlertKey)){ continue }
+        if($recentAt.Count -ge $MaxPerWindow){ break }
+        $cardLabel=(([string]$item.CardLabel) -replace '[\x00-\x1f\x7f-\x9f]',' ').Trim()
+        $reason=(([string]$item.Reason) -replace '[\x00-\x1f\x7f-\x9f]',' ').Trim()
+        if(!$cardLabel){ $cardLabel='작업' }
+        if(!$reason){ $reason='판단 필요' }
+        $msg="[from board] blocked: $cardLabel · $reason"
+        $ok=$false
+        try{
+            $global:LASTEXITCODE=0
+            if($HerdrArgs -and $HerdrArgs.Count){
+                & $HerdrCommand @HerdrArgs agent prompt claude $msg 2>$null | Out-Null
+            }else{
+                & $HerdrCommand agent prompt claude $msg 2>$null | Out-Null
+            }
+            $ok=($LASTEXITCODE -eq 0)
+        }catch{ $ok=$false }
+        $nowIso=$Now.ToString('o')
+        $recentAt.Add($nowIso)
+        if($ok){
+            $sentKeys[$item.AlertKey]=$nowIso
+            $dispatched.Add($msg)
+        }
+        $dirty=$true
+    }
+    if($dirty){
+        try{
+            $utf8=[Text.UTF8Encoding]::new($false)
+            $payload=@{sentKeys=$sentKeys;recentAt=@($recentAt)} | ConvertTo-Json -Depth 4 -Compress
+            [IO.File]::WriteAllText($statePath,$payload,$utf8)
+        }catch{}
+    }
+    @($dispatched)
 }

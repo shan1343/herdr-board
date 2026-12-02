@@ -7,6 +7,7 @@ if(!$Once){ $Host.UI.RawUI.WindowTitle='백그라운드' }
 . (Join-Path $PSScriptRoot 'board-usage.ps1')
 . (Join-Path $PSScriptRoot 'board-render.ps1')
 . (Join-Path $PSScriptRoot 'board-demo.ps1')
+. (Join-Path $PSScriptRoot 'board-remote.ps1')
 $workerScope=if (!$Demo) { New-BoardWorkerScope $LogRoot $Session $SharedLogRoot $ProjectPath $CodexSessionsPath }
 $claudeSessions=Join-Path ([Environment]::GetFolderPath('UserProfile')) '.claude\sessions'
 $e=[char]27; $cB="$e[1m"; $cC="$e[36m"; $cG="$e[32m"; $cM="$e[90m"; $cX="$e[0m"
@@ -57,54 +58,62 @@ while($true){
   $w=[Math]::Max(1,$cols-1)
   $limit=[Math]::Max(1, $(if($Height){$Height}else{$size.Height})-1)
   $out=[Collections.Generic.List[string]]::new()
-  $out.Add("$e[1;97;48;2;233;84;32m  백그라운드  $($now.ToString('HH:mm:ss'))  v2.11  $cX")
-  $jobs=@()
+  $out.Add("$e[1;97;48;2;233;84;32m  백그라운드  $($now.ToString('HH:mm:ss'))  v2.13  $cX")
+  $finished=@(); $remoteSnapshot=$null
   if($Demo){ $running=@((Get-BoardDemo $now).Workers.Active) }
   else{
     $snapshot=Get-BoardWorkers $workerScope.LogRoot $claudeSessions $workerScope
-    $jobs=@($snapshot.Jobs | Where-Object EventLog | Sort-Object { $_.EventLog.LastWriteTimeUtc } -Descending)
-    $running=@($snapshot.Active)
-  }
-  $doneLine=$null
-  if($out.Count+$running.Count -lt $limit){
-    foreach($job in $jobs){
-      $key=$job.Card
-      if($key -in $running.Card){ continue }
-      $events=@(Read-WorkerEvents $job.EventLog.FullName)
-      if(!$events.Count -or $events[-1].type -ne 'turn.completed'){ continue }
-      $message=($events | Where-Object {$_.item.type -eq 'agent_message'} | Select-Object -Last 1).item.text
-      $sentence=(([string]$message -replace '[\x00-\x1f\x7f-\x9f]',' ' ).Trim() -split '(?<=[.!?。])\s+',2)[0]
-      $chars=[Globalization.StringInfo]::new($sentence)
-      if($chars.LengthInTextElements -gt 40){ $sentence=$chars.SubstringByTextElements(0,39)+'…' }
-      $title=Clean-BoardText (Get-BoardCardTitle $job.Root $key $key)
-      $doneLine="${cG}done$cX  $title  $sentence"
-      break
+    $running=@($snapshot.Active | Where-Object { $_ })
+    $finished=@($snapshot.Finished | Where-Object { $_ })
+    $remoteSnapshot=Get-BoardRemoteWorkers $workerScope
+    if($remoteSnapshot.Enabled -and $remoteSnapshot.Available -and !$remoteSnapshot.Stale){
+      $running=@($remoteSnapshot.Active | Where-Object {$_})+@($running)
+      $finished=@($finished)+@($remoteSnapshot.Finished | Where-Object {$_})
     }
+    $finished=@($finished | Where-Object { $_.CompletedAt } | Sort-Object CompletedAt -Descending)
   }
-  $details=[Math]::Max(0,$limit-$out.Count-$running.Count-[int][bool]$doneLine)
-  foreach($worker in $running){
-    $stale=if ($worker.Root) { Test-BoardStale $worker.Root $worker.Card $now } else { $false }
-    $elapsed=Format-BoardElapsed $worker.Minutes -Stale:$stale
-    $elapsedWidth=Get-BoardTextWidth ($elapsed -replace '\x1b\[[0-9;]*m','')
-    $title="${cC}working$cX  $cB$(Clean-BoardText $worker.Title)$cX"
-    $out.Add("$(Fit-BoardLine $title ([Math]::Max(1,$w-$elapsedWidth-2)))  $elapsed")
+  $recentFinished=@($finished | Select-Object -First 5)
+  $total=$running.Count+$recentFinished.Count
+  $remoteNote=if($remoteSnapshot.Enabled){
+    if($remoteSnapshot.Available -and !$remoteSnapshot.Stale){$rr=@($remoteSnapshot.Active|Where-Object{$_}).Count; if($rr -gt 0){" · 원격 $rr 실행"}else{''}}
+    elseif($remoteSnapshot.Pending -and !$remoteSnapshot.Error){' · 원격 조회 중'}
+    else{' · 원격 조회 지연/실패'}
+  }else{''}
+  if(!$Demo -and !$snapshot.Available -and !$total){ $out.Add("  로컬 일꾼 상태 조회 실패$remoteNote") }
+  elseif($total){
+    $localWarning=if(!$Demo -and !$snapshot.Available){' · 로컬 조회 실패'}else{''}
+    $out.Add("  작업 $($running.Count)$remoteNote · 최근 끝낸 일 $($recentFinished.Count)$localWarning")
+  }
+  elseif($remoteNote){ $out.Add("  $($remoteNote -replace '^\s*·\s*','')") }
+  $activeSlots=[Math]::Max(0,$limit-$out.Count)
+  $runningShown=@($running)
+  if($running.Count -gt $activeSlots){$runningShown=@($running | Select-Object -First ([Math]::Max(0,$activeSlots-1)))}
+  $hiddenRunning=$running.Count-$runningShown.Count
+  $overflowRow=[int]($hiddenRunning -gt 0 -and $activeSlots -gt 0)
+  $details=[Math]::Max(0,$limit-$out.Count-$runningShown.Count-$overflowRow-$recentFinished.Count-2)
+  foreach($worker in $runningShown){
+    $stale=if($worker.Remote){[bool]$worker.Stale}elseif ($worker.Root) { Test-BoardStale $worker.Root $worker.Card $now } else { $false }
+    $elapsed=Format-BoardElapsed $worker.Minutes; $state=if($stale){"working · 멈춤?"}else{"working"}
+    $identity=Format-BoardTaskIdentity $worker.Agent $(if($worker.Remote){'원격'}elseif($worker.Device.Name){$worker.Device.Name}) -WorkerRun
+    $worker | Add-Member -NotePropertyName WorkerRun -NotePropertyValue $true -Force
+    $out.Add((Format-BoardTaskLine "$cC$state$cX" $identity $worker $worker.Title $elapsed $w))
     if($details -gt 0){
       $details--
-      $platform=$platformNames[$worker.Agent]
-      $model=([string]$worker.Model -replace '[\x00-\x1f\x7f-\x9f]',' ').Trim()
-      $effort=([string]$worker.Effort -replace '[\x00-\x1f\x7f-\x9f]',' ').Trim()
-      if($model -match '\s+\((low|medium|high|xhigh|max|ultra)\)$'){
-        if(!$effort){ $effort=$Matches[1] }
-        $model=$model.Substring(0,$model.Length-$Matches[0].Length)
-      }
-      if(!$model){ $model='—' }
-      if(!$effort){ $effort='—' }
-      $last=if($worker.LogPath){ Read-WorkerEvents $worker.LogPath | Select-Object -Last 1 }
-      $out.Add("    $cM$platform · $model · $effort · 지금: $(Get-WorkerStep $last)$cX")
+      $step=if($worker.Remote){ '원격 상태 확인' }elseif($worker.LogKind -match '(^|\.)log$'){ '텍스트 로그 실행 중' }elseif($worker.LogPath){ Get-WorkerStep (Read-WorkerEvents $worker.LogPath | Select-Object -Last 1) }else{ '작업 중' }
+      $out.Add("    ${cM}$step$cX")
     }
   }
-  if($doneLine){ $out.Add($doneLine) }
-  elseif(!$running.Count -and $out.Count -lt $limit){ $out.Add("  $cM"+"백그라운드 작업 없음$cX") }
+  if($overflowRow){$out.Add("  $cM… 외 ${hiddenRunning}개 실행 중 (창 확대)$cX")}
+  if($recentFinished.Count -and $out.Count -lt $limit){
+    if(($limit-$out.Count) -ge 2){ $out.Add('') }
+    if($out.Count -lt $limit){ $out.Add("${cB}끝낸 일 $($recentFinished.Count)$cX") }
+    $terminalSlots=[Math]::Max(0,$limit-$out.Count)
+    foreach($worker in ($recentFinished | Select-Object -First $terminalSlots)){
+      $identity=Format-BoardTaskIdentity $worker.Agent $(if($worker.Remote){'원격'}elseif($worker.Device.Name){$worker.Device.Name}) -WorkerRun
+      $out.Add((Format-BoardDoneLine $identity $worker.Title $worker.CompletedAt $worker.State $w))
+    }
+  }
+  if(!$total -and ($Demo -or $snapshot.Available) -and !$remoteSnapshot.Enabled -and $out.Count -lt $limit){ $out.Add("  $cM"+"백그라운드 작업 없음$cX") }
   $frame=@($out | ForEach-Object { Fit-BoardLine $_ $w })
   if($Once){ [Console]::Write(($frame -join [Environment]::NewLine)); break }
   Write-BoardFrame $frame
@@ -116,3 +125,4 @@ while($true){
     if($current.Width -ne $size.Width -or $current.Height -ne $size.Height){ break }
   }
 }
+

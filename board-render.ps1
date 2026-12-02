@@ -57,3 +57,139 @@ function Get-BoardTextWidth([string]$Value){
     }
     $width
 }
+function Format-BoardWorkerLabel($Worker){
+    $card=Clean-BoardText $Worker.Card
+    $title=Clean-BoardText $Worker.Title
+    if(!$title){ if($card){return $card}; return '백그라운드 작업' }
+    if(!$card -or $title -eq $card -or $title.StartsWith("$card ")){ return $title }
+    if($Worker.Remote -or $card -match '^(?i)O\d+-' -or $card -match '(?i)-(?:worker\d+|r\d+|retry[\w-]*)$'){
+        $base=$card -replace '(?i)-(?:worker\d+|r\d+|retry[\w-]*)$',''
+        if($base -ne $card -and $title.StartsWith("$base ")){$title=$title.Substring($base.Length+1)}
+        return "$card · $title"
+    }
+    # Preserve the visible card code while leaving room for the actual purpose.
+    $label=if($card -match '^([A-Za-z]+(?:-[A-Za-z]+)?\d+[A-Za-z]*)(?:-|$)'){$Matches[1]}else{$card}
+    if($card -match '(?i)-retry(?:[\w-]*)$' -and $label -ne $card){$label+='-retry'}
+    "$label · $title"
+}
+function Format-BoardWorkerModelLabel($Worker){
+    $model=Clean-BoardText $Worker.Model
+    $effort=(Clean-BoardText $Worker.Effort).ToLowerInvariant()
+    if(!$effort -and $model -match '\((low|medium|high|xhigh|max|ultra)\)$'){$effort=$Matches[1]}
+    $kind=if($Worker -and $Worker.PSObject.Properties['Agent']){[string]$Worker.Agent}elseif($Worker -and $Worker.PSObject.Properties['Kind']){[string]$Worker.Kind}else{''}
+    $alias=if($model -match '(?i)(?:gpt-[\d.]+-)?sol\b'){'sol'}elseif($model -match '(?i)(?:gpt-[\d.]+-)?astra\b'){'astra'}elseif($model -match '(?i)(?:gpt-[\d.]+-)?luna\b'){'luna'}elseif($model -match '(?i)Opus'){'opus'}elseif($model -match '(?i)Neon|gemini|agy' -or (!$model -and $kind -eq 'agy')){'agy'}elseif($model){$model.Split(' ')[0]}else{'—'}
+    $effortShort=switch($effort){'minimal'{'min'};'low'{'low'};'medium'{'med'};'high'{'high'};'xhigh'{'xhigh'};'max'{'max'};'ultra'{'ult'};default{$null}}
+    if($effortShort){"$alias $effortShort"}else{$alias}
+}
+function Format-BoardModelColored([string]$Model,[string]$Effort,[string]$Kind){
+    $esc=[char]27; $reset="$esc[0m"; $muted="$esc[90m"
+    $m=Clean-BoardText $Model
+    $ef=(Clean-BoardText $Effort).ToLowerInvariant()
+    if(!$ef -and $m -match '\((low|medium|high|xhigh|max|ultra)\)$'){$ef=$Matches[1]}
+    $alias=if($m -match '(?i)(?:gpt-[\d.]+-)?sol\b'){'sol'}elseif($m -match '(?i)(?:gpt-[\d.]+-)?astra\b'){'astra'}elseif($m -match '(?i)(?:gpt-[\d.]+-)?luna\b'){'luna'}elseif($m -match '(?i)Opus'){'opus'}elseif($m -match '(?i)Neon|gemini|agy' -or (!$m -and $Kind -eq 'agy')){'agy'}elseif($m -and $m -ne '—'){$m.Split(' ')[0]}else{'—'}
+    $mColor=switch($alias){
+        'sol'   {"$esc[36m"}
+        'astra' {"$esc[35m"}
+        'agy'   {"$esc[32m"}
+        'opus'  {"$esc[36m"}
+        '—'     {$muted}
+        default {"$esc[37m"}
+    }
+    $efShort=switch($ef){'minimal'{'min'};'low'{'low'};'medium'{'med'};'high'{'high'};'xhigh'{'xhigh'};'max'{'max'};'ultra'{'ult'};default{$null}}
+    $efColor=switch($ef){
+        'high'  {"$esc[33m"}
+        'xhigh' {"$esc[31m"}
+        'max'   {"$esc[31m"}
+        'ultra' {"$esc[31m"}
+        default {$muted}
+    }
+    if($efShort){"$mColor$alias$reset $efColor$efShort$reset"}else{"$mColor$alias$reset"}
+}
+
+# Identity is separate from the card/run ID; never truncate it in an owner column.
+function Format-BoardTaskIdentity($Kind,[string]$Device,[switch]$Lead,[switch]$WorkerRun){
+    if($Lead){return '[Codex 하위 지휘]'}
+    switch($Kind){
+        'codex' {
+            if($Device -match '(?i)^(?:원격|remote)$'){return '[Codex · 원격]'}
+            if($Device -match '(?i)^(?:로컬|local)$'){return '[Codex · 로컬]'}
+            if($Device){return "[Codex · $(Clean-BoardText $Device)]"}
+            if($WorkerRun){return '[Codex · 로컬]'}
+            return '[Codex · 기기?]'
+        }
+        'agy' {return '[agy]'}
+        'claude' {return '[Claude]'}
+        'you' {return '[You]'}
+        default {return '[담당 미확인]'}
+    }
+}
+
+# Both screens use the same display-cell layout for headers and task rows.
+function Get-BoardTaskColumns([int]$Width){
+    $separator=if($Width -ge 55){' | '}else{'|'}
+    $budget=[Math]::Max(5,$Width-4*$separator.Length)
+    if($Width -ge 55){
+        $owner=if($Width -ge 95){20}else{16}
+        $model=if($Width -ge 95){12}else{11}
+        $state=if($Width -ge 95){14}else{7}
+        $elapsed=if($Width -ge 95){7}else{4}
+        return [pscustomobject]@{Widths=@($owner,$model,[Math]::Max(5,$budget-$owner-$model-$state-$elapsed),$state,$elapsed);Separator=$separator}
+    }
+    $widths=@(4,1,1,1,1)
+    if($budget -lt 8){$widths=@(1,1,1,1,1)}
+    $remaining=$budget-($widths | Measure-Object -Sum).Sum
+    # Preserve state and elapsed, then model/identity; give extra room to purpose.
+    foreach($target in @(@(3,7),@(4,4),@(1,8),@(2,5),@(0,8),@(1,11),@(2,10),@(0,18),@(4,7),@(3,14))){
+        $index=$target[0]; $add=[Math]::Min($remaining,[Math]::Max(0,$target[1]-$widths[$index]))
+        $widths[$index]+=$add; $remaining-=$add
+    }
+    $widths[2]+=$remaining
+    [pscustomobject]@{Widths=$widths;Separator=$separator}
+}
+function Format-BoardTaskCells([string[]]$Cells,[int]$Width){
+    $layout=Get-BoardTaskColumns $Width
+    $parts=for($i=0;$i -lt 5;$i++){
+        $limit=$layout.Widths[$i]
+        $cell=Fit-BoardLine $Cells[$i] $limit
+        $cell+(' '*[Math]::Max(0,$limit-(Get-BoardTextWidth $cell)))
+    }
+    Fit-BoardLine ($parts -join $layout.Separator) $Width
+}
+function Format-BoardTaskHeader([int]$Width){
+    Format-BoardTaskCells @('누가','모델·강도','할 일','상태','경과') $Width
+}
+function Format-BoardTaskLine([string]$State,[string]$Identity,$Task,[string]$Title,[string]$Elapsed,[int]$Width){
+    $esc=[char]27; $reset="$esc[0m"
+    $kind=if($Task -and $Task.PSObject.Properties['Agent']){[string]$Task.Agent}elseif($Task -and $Task.PSObject.Properties['Kind']){[string]$Task.Kind}else{''}
+    $modelColored=Format-BoardModelColored ([string]$Task.Model) ([string]$Task.Effort) $kind
+    $title=Clean-BoardText $Title
+    $id=Clean-BoardText $Task.Card
+    if($Task.WorkerRun -and $id -and $title -match ('^'+[regex]::Escape($id)+'(?:\s*·\s*|\s+)')){$title=$title.Substring($Matches[0].Length)}
+    if($id -and $Task.WorkerRun -and !$title.Contains($id)){$title+=" · $id"}
+    Format-BoardTaskCells @("$esc[38;2;218;196;139m$(Clean-BoardText $Identity)$reset",$modelColored,$title,$State,$Elapsed) $Width
+}
+function Format-BoardDoneLine([string]$Identity,[string]$Title,$CompletedAt,[string]$State,[int]$Width){
+    $esc=[char]27; $reset="$esc[0m"; $muted="$esc[90m"
+    $sep=if($Width -ge 55){' | '}else{'|'}
+    $budget=[Math]::Max(5,$Width-2*$sep.Length)
+    $ownerW=if($Width -ge 95){18}elseif($Width -ge 55){16}else{[Math]::Min(10,[Math]::Max(4,[int]($budget/4)))}
+    $timeW=5
+    $titleW=[Math]::Max(4,$budget-$ownerW-$timeW)
+    $timeStr=if($CompletedAt){try{([DateTimeOffset]$CompletedAt).ToLocalTime().ToString('HH:mm')}catch{'—'}}else{'—'}
+    $cleanTitle=Clean-BoardText $Title
+    if($State -eq 'failed'){$cleanTitle="$esc[31m[실패]$reset $cleanTitle"}
+    $c0=Fit-BoardLine "$esc[38;2;218;196;139m$(Clean-BoardText $Identity)$reset" $ownerW
+    $c0+=' '*[Math]::Max(0,$ownerW-(Get-BoardTextWidth $c0))
+    $c1=Fit-BoardLine $cleanTitle $titleW
+    $c1+=' '*[Math]::Max(0,$titleW-(Get-BoardTextWidth $c1))
+    $c2=Fit-BoardLine "$muted$timeStr$reset" $timeW
+    $c2+=' '*[Math]::Max(0,$timeW-(Get-BoardTextWidth $c2))
+    Fit-BoardLine (@($c0,$c1,$c2) -join $sep) $Width
+}
+function Format-BoardBlockedLine([string]$CardLabel,[string]$Reason,[int]$Width){
+    $esc=[char]27; $reset="$esc[0m"
+    $card=Clean-BoardText $CardLabel
+    $why=Clean-BoardText $Reason
+    $line=if($why){"$esc[1;31m[blocked]$reset $esc[1;33m$card$reset $esc[90m·$reset $esc[97m$why$reset"}else{"$esc[1;31m[blocked]$reset $esc[1;33m$card$reset"}
+    Fit-BoardLine $line $Width
+}

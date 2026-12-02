@@ -95,9 +95,70 @@ function Resolve-BoardRoom($Scope,[string]$Name) {
 function Get-BoardCardRoom($Scope,[string]$Root,[string]$Card) {
     if ($Card -notmatch '^[\w-]+$') { return }
     $cardText=Read-BoardUsageText (Join-Path $Root "card-$Card.md")
-    if ($cardText -match '(?m)^[ \t]*작업실[ \t]*:[ \t]*([^ \t\r\n][^\r\n]*)') {
-        Resolve-BoardRoom $Scope $Matches[1]
+    $tags=@([regex]::Matches($cardText,'(?m)^[ \t]*작업실[ \t]*:[ \t]*([^ \t\r\n][^\r\n]*)') | ForEach-Object { Resolve-BoardRoom $Scope $_.Groups[1].Value } | Sort-Object -Unique)
+    if ($tags.Count -eq 1) { return $tags[0] }
+    if ($tags.Count -gt 1) { return '?' }
+    # Only the structured completion field is an ownership declaration. Body
+    # examples and references to other rooms must never move a worker.
+    $owners=@(foreach ($line in ($cardText -split '\r?\n')) {
+        if ($line -notmatch '^[ \t]*(?:-[ \t]*)?끝 조건[ \t]*:[ \t]*(.+)$') { continue }
+        $condition=$Matches[1].Replace('/','\')
+        foreach ($entry in $Scope.Roots.GetEnumerator()) {
+            $rootPath=ConvertTo-BoardPath $entry.Key
+            # Effective-space inventory establishes this state directory;
+            # completion artifacts may live in out/ as well as logs/.
+            if($Scope.Rooms.ContainsKey($entry.Value) -and (Split-Path $rootPath -Leaf) -eq 'logs'){
+                $rootPath=Split-Path $rootPath -Parent
+            }
+            if ($rootPath -and $condition -match ('(?i)(?<![\w\\:])'+[regex]::Escape($rootPath)+'(?=\\|[\s`"'']|$)')) { $entry.Value }
+        }
+    })
+    $owners=@($owners | Sort-Object -Unique)
+    if ($owners.Count -eq 1) { return $owners[0] }
+    if ($owners.Count -gt 1) { return '?' }
+}
+
+function Resolve-BoardJobCard([string]$Root,[string]$Id,$Cards) {
+    $exact=@($Cards | Where-Object { $_.BaseName -eq "card-$Id" })
+    if ($exact.Count -eq 1) { return $exact[0] }
+    $prompt=Read-BoardUsageText (Join-Path $Root "exec-$Id.prompt.txt")
+    if ($prompt) {
+        $normalized=$prompt.Replace('/','\')
+        $referenced=@($Cards | Where-Object {
+            $normalized -match ('(?i)(?<![\w\\:])'+[regex]::Escape($_.FullName.Replace('/','\'))+'(?=[\s`"'']|$)')
+        })
+        if ($referenced.Count -eq 1) { return $referenced[0] }
+        if ($referenced.Count -gt 1) { return '?' }
     }
+    $prefix=$Id -replace '(?i)-retry(?:-?\d+)?$',''
+    $prefixed=@($Cards | Where-Object { $_.BaseName.StartsWith("card-$prefix-",[StringComparison]::OrdinalIgnoreCase) })
+    if ($prefixed.Count -eq 1) { return $prefixed[0] }
+    if ($prefixed.Count -gt 1) { return '?' }
+}
+
+function Read-BoardWorkerState($Scope,[string]$Root,[string]$Id,[string]$CardPath,[string]$Room,$Logs) {
+    if (!$CardPath -or $Room -eq '?') { return }
+    $text=Read-BoardUsageText (Join-Path $Root "exec-$Id.state.json")
+    if (!$text) { return }
+    try { $state=ConvertFrom-Json -InputObject $text -ErrorAction Stop } catch { return }
+    if ($state.schema -ne 1 -or $state.machine -ne [Environment]::MachineName -or
+        $state.session -ne $Room -or $state.state -notin 'working','done','failed','blocked' -or
+        $state.card -ne ([IO.Path]::GetFileNameWithoutExtension($CardPath).Substring(5)) -or
+        (ConvertTo-BoardPath $state.cardPath) -ne (ConvertTo-BoardPath $CardPath) -or
+        $state.wrapperPid -notmatch '^\d+$' -or [long]$state.wrapperPid -le 0) { return }
+    $started=ConvertTo-BoardUsageDate $state.startedAt
+    $finished=ConvertTo-BoardUsageDate $state.finishedAt
+    if ($state.state -eq 'blocked' -and $state.decisionPending -ne $true) { return }
+    if (!$started -or $started -gt [DateTimeOffset]::Now.AddMinutes(1)) { return }
+    if ($state.state -ne 'working') {
+        if (!$finished -or $finished -lt $started -or $finished -gt [DateTimeOffset]::Now.AddMinutes(1) -or
+            $null -eq $state.exitCode -or $state.exitCode -notmatch '^-?\d+$' -or
+            ($state.state -eq 'done' -and [long]$state.exitCode -ne 0) -or
+            ($state.state -eq 'failed' -and [long]$state.exitCode -eq 0)) { return }
+    }
+    if($state.PSObject.Properties['model'] -and [string]$state.model -notmatch '^[A-Za-z0-9][A-Za-z0-9./:_-]{0,127}$'){$state.model=$null}
+    if($state.PSObject.Properties['effort'] -and $state.effort -notin 'minimal','low','medium','high','xhigh','max','ultra'){$state.effort=$null}
+    $state
 }
 
 function Read-BoardWorkerLaunch([string]$Path) {
@@ -165,28 +226,49 @@ function Get-BoardRolloutRoom($Scope,[string]$Thread,[IO.FileInfo]$EventLog) {
 
 function Get-BoardWorkerLogIndex($Scope) {
     $roots=@($Scope.LogRoot,$Scope.SharedLogRoot)+@($Scope.Roots.Keys)
+    $knownCards=@{}
+    foreach($allowedRoot in ($roots | Select-Object -Unique)){
+        foreach($file in (Get-ChildItem -LiteralPath $allowedRoot -Filter 'card-*.md' -File -ErrorAction SilentlyContinue)){
+            if($file.BaseName -match '^card-[\w-]+$'){ $knownCards[(ConvertTo-BoardPath $file.FullName)]=$file }
+        }
+    }
     foreach ($root in ($roots | Select-Object -Unique)) {
         if (!$root) { continue }
         $files=@(Get-ChildItem -LiteralPath $root -File -ErrorAction SilentlyContinue | Where-Object {
             ($_.Extension -in '.log','.jsonl' -and $_.BaseName -match '^exec-[\w-]+$') -or
+            ($_.Name -match '^exec-[\w-]+\.state\.json$') -or
             ($_.Extension -eq '.md' -and $_.BaseName -match '^card-[\w-]+$')
         })
-        foreach ($group in ($files | Group-Object { $_.BaseName.Substring(5) })) {
+        foreach ($group in ($files | Group-Object { $_.Name -replace '^(?:exec-|card-)','' -replace '\.(?:state\.json|log|jsonl|md)$','' })) {
             $card=$group.Name
             $logs=@($group.Group | Where-Object Extension -in '.log','.jsonl')
-            $cardFile=$group.Group | Where-Object Extension -eq '.md' | Select-Object -First 1
+            $cardFile=Resolve-BoardJobCard $root $card @($files | Where-Object Extension -eq '.md')
+            $sidecarFile=$group.Group | Where-Object Name -eq "exec-$card.state.json" | Select-Object -First 1
+            $sidecar=$null
+            if($sidecarFile){try{$sidecar=ConvertFrom-Json -InputObject (Read-BoardUsageText $sidecarFile.FullName) -ErrorAction Stop}catch{}}
+            $sidecarCard=$null
+            if($sidecar){$sidecarPath=ConvertTo-BoardPath $sidecar.cardPath; if($sidecarPath){$sidecarCard=$knownCards[$sidecarPath]}}
+            # A sidecar may reference only an inventoried card, never arbitrary
+            # paths. Conflicting exact associations fail closed.
+            if($sidecarCard){
+                if($cardFile -and $cardFile -isnot [string] -and $cardFile.FullName -ne $sidecarCard.FullName){$cardFile='?'}
+                else{$cardFile=$sidecarCard}
+            }
+            $associationAmbiguous=$cardFile -is [string] -and $cardFile -eq '?'
+            if ($associationAmbiguous) { $cardFile=$null }
             $cardPath=if ($cardFile) { $cardFile.FullName }
             $eventLog=$logs | Where-Object Extension -eq '.jsonl' | Select-Object -First 1
-            $tag=$null
+            $tag=if($associationAmbiguous){'?'}else{$null}
             if ($cardFile) {
                 $cardKey="card|$($cardFile.FullName)|$($cardFile.LastWriteTimeUtc.Ticks)|$($cardFile.Length)"
                 if ($Scope.FileCache -and $Scope.FileCache.ContainsKey($cardKey)) { $tag=$Scope.FileCache[$cardKey] }
                 else {
-                    $tag=Get-BoardCardRoom $Scope $root $card
+                    $tag=Get-BoardCardRoom $Scope $cardFile.DirectoryName $cardFile.BaseName.Substring(5)
                     if ($Scope.FileCache) { $Scope.FileCache[$cardKey]=$tag }
                 }
             }
             $room=$tag
+            if($sidecarCard -and $Scope.Roots[$root] -and $room -and $room -ne $Scope.Roots[$root]){ $room='?' }
             if (!$room -and $eventLog) {
                 $logKey="log|$($eventLog.FullName)|$($eventLog.LastWriteTimeUtc.Ticks)|$($eventLog.Length)"
                 if ($Scope.FileCache -and $Scope.FileCache.ContainsKey($logKey)) { $launch=$Scope.FileCache[$logKey] }
@@ -202,8 +284,12 @@ function Get-BoardWorkerLogIndex($Scope) {
             }
             if (!$room) { $room=$Scope.Roots[$root] }
             if (!$room) { $room=$Scope.Work }
+            if($sidecarCard -and $Scope.Roots[$sidecarCard.DirectoryName] -and $Scope.Roots[$sidecarCard.DirectoryName] -ne $room){$room='?'}
+            $state=Read-BoardWorkerState $Scope $root $card $cardPath $room $logs
+            # Without validated metadata a cross-root path is not authority.
+            if($sidecarCard -and $sidecarCard.DirectoryName -ne $root -and !$state){$room='?'}
             [pscustomobject]@{
-                Card=$card; Root=$root; Session=$room; Tag=$tag; CardPath=$cardPath; EventLog=$eventLog; Files=$logs
+                Card=$card; CardId=$(if($cardFile){$cardFile.BaseName.Substring(5)}else{$card}); Root=$root; CardRoot=$(if($cardFile){$cardFile.DirectoryName}else{$root}); Session=$room; Tag=$tag; CardPath=$cardPath; EventLog=$eventLog; Files=$logs; Lifecycle=$state; StatePath=$sidecarFile.FullName
             }
         }
     }
@@ -220,8 +306,29 @@ function Get-BoardLaunchCwd([string[]]$Flags) {
 }
 
 
-function Read-BoardClaudeWorkerSession([string]$Root,[int]$ProcessId) {
+function Read-BoardClaudeWorkerSession([string]$Root,[int]$ProcessId,[DateTime]$ProcessStarted=[DateTime]::MinValue) {
     $text=Read-BoardUsageText (Join-Path $Root "$ProcessId.json")
     if (!$text) { return }
-    try { ConvertFrom-Json -InputObject $text -ErrorAction Stop } catch {}
+    try { $session=ConvertFrom-Json -InputObject $text -ErrorAction Stop } catch { return }
+    if($ProcessStarted -ne [DateTime]::MinValue){
+        foreach($field in 'procStart','startedAt'){
+            $value=$session.$field
+            $recorded=$null
+            if([string]$value -match '^\d+$'){
+                try{
+                    $number=[long]$value
+                    if($field -eq 'procStart'){$recorded=[DateTimeOffset]([DateTime]::FromFileTimeUtc($number))}
+                    else{$recorded=[DateTimeOffset]::FromUnixTimeMilliseconds($number)}
+                    if($recorded.Year -lt 2000){$recorded=$null}
+                }catch{$recorded=$null}
+            }else{$recorded=ConvertTo-BoardUsageDate $value}
+            if($recorded){
+                if([Math]::Abs(($ProcessStarted-$recorded.LocalDateTime).TotalSeconds) -gt 10){return}
+                # procStart is the actual process identity; startedAt can be a
+                # later session registration timestamp.
+                break
+            }
+        }
+    }
+    $session
 }

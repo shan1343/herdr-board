@@ -13,7 +13,7 @@
         Workers=[pscustomobject]@{
             Available=$true
             Active=@(
-                [pscustomobject]@{Agent='codex';Title='검색 필터 추가';Minutes=4;Model='gpt-6.2-sol';Effort='medium';Device=@{Name='Remote Lab'}}
+                [pscustomobject]@{Agent='codex';Title='검색 필터 추가';Minutes=4;Model='gpt-6.2-sol';Effort='medium';Device=@{Name='Remote'}}
                 [pscustomobject]@{Agent='claude';Title='예제 코드 검토';Minutes=2;Model='opus';Effort='high'}
             )
         }

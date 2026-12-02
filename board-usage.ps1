@@ -115,6 +115,37 @@ function Get-BoardCodexUsage([string]$SessionsPath, [string]$ModelSessionId) {
     }
     return $Row
 }
+function Get-BoardCodexEduCredits([string]$SessionsPath) {
+    # Edu shows credits only: newest rollout's rate_limits.credits under the Edu CODEX_HOME.
+    if (-not $SessionsPath -or -not (Test-Path -LiteralPath $SessionsPath)) { return $null }
+    if (-not $script:BoardEduCache -or $script:BoardEduCache.Path -ne $SessionsPath -or
+        ([DateTime]::UtcNow - $script:BoardEduCache.Scanned).TotalSeconds -ge 30) {
+        $File = Get-ChildItem -LiteralPath $SessionsPath -Filter 'rollout*.jsonl' -File -Recurse -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+        $Result = $null
+        if ($File) {
+            $Text = Read-BoardUsageText $File.FullName
+            $Model = $null; $Effort = $null
+            foreach ($ContextLine in @(($Text -split '\r?\n') | Where-Object { $_ -match '"turn_context"' } | Select-Object -Last 1)) {
+                try { $ContextEvent = $ContextLine | ConvertFrom-Json -ErrorAction Stop; $Model = [string]$ContextEvent.payload.model; $Effort = [string]$ContextEvent.payload.effort } catch {}
+            }
+            $Lines = @(($Text -split '\r?\n') | Where-Object { $_ -match '"credits"' })
+            for ($i = $Lines.Count - 1; $i -ge 0 -and !$Result; $i--) {
+                try {
+                    $Event = $Lines[$i] | ConvertFrom-Json -ErrorAction Stop
+                    $Credits = $Event.payload.rate_limits.credits
+                    if ($Credits) {
+                        $Balance = $null
+                        if ($null -ne $Credits.balance -and [string]$Credits.balance -match '^\d+(\.\d+)?$') { $Balance = [double]$Credits.balance }
+                        $Result = [pscustomobject]@{ HasCredits = [bool]$Credits.has_credits; Unlimited = [bool]$Credits.unlimited; Balance = $Balance; CapturedAt = ConvertTo-BoardUsageDate $Event.timestamp; LastWriteUtc = $File.LastWriteTimeUtc; Model = $Model; Effort = $Effort }
+                    }
+                } catch { continue }
+            }
+        }
+        $script:BoardEduCache = @{ Path = $SessionsPath; Scanned = [DateTime]::UtcNow; Result = $Result }
+    }
+    return $script:BoardEduCache.Result
+}
 function Get-BoardUsage($Config, $Sessions) {
     $Claude = New-BoardUsageRow 'claude'
     try {
