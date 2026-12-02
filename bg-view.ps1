@@ -58,7 +58,7 @@ while($true){
   $w=[Math]::Max(1,$cols-1)
   $limit=[Math]::Max(1, $(if($Height){$Height}else{$size.Height})-1)
   $out=[Collections.Generic.List[string]]::new()
-  $out.Add("$e[1;97;48;2;233;84;32m  백그라운드  $($now.ToString('HH:mm:ss'))  v2.13  $cX")
+  $out.Add("$e[1;97;48;2;233;84;32m  백그라운드  $($now.ToString('HH:mm:ss'))  v2.14  $cX")
   $finished=@(); $remoteSnapshot=$null
   if($Demo){ $running=@((Get-BoardDemo $now).Workers.Active) }
   else{

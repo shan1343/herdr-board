@@ -126,8 +126,10 @@ function Get-BoardDeclaredResult($Scope,$Job,[DateTime]$Started) {
 }
 
 function Get-BoardFailureReason($Job){
+    if($Job.Lifecycle -and $Job.Lifecycle.reason){return [string]$Job.Lifecycle.reason}
     $paths=@((Join-Path $Job.Root "exec-$($Job.Card).err"),(Join-Path $Job.Root "exec-$($Job.Card).log.err"))
     $text=(@($paths | ForEach-Object {Read-BoardUsageText $_ 16384}) -join "`n")
+    if($text -match '스킬 미사용/무작업'){return '스킬 미사용/무작업'}
     if($text -match '(?i)not inside a trusted directory|not a trusted directory|safe\.directory'){return '신뢰폴더'}
     if($text -match '(?i)\bTLS\b|\bSSL\b|timed?\s*out|timeout|connection (?:reset|refused)|network (?:error|unreachable)'){return '네트워크'}
     if($text -match '(?i)permission denied|access (?:is )?denied|unauthorized|forbidden|EACCES'){return '권한'}
