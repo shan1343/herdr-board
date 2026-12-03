@@ -17,7 +17,7 @@ Herdr Board는 에이전트 상태, 작업 카드, 백그라운드 작업, 남�
 
 Herdr Board is a Windows terminal dashboard for people who coordinate Claude Code, Codex and Antigravity in [Herdr](https://herdr.dev/). It puts agent activity, task cards, background workers and subscription quota in one place without asking a model to summarize itself. The dashboard itself makes no model calls.
 
-*The screenshot is an actual terminal capture with synthetic data, from v2.9. v2.13 added flicker-free overwrite redraw, live-process-only task filtering, color-coded short model/effort labels, fresh blocked highlights with rate-limited alerts, and a 5-item recent completed view. v2.14 adds task-card checks.*
+*Terminal capture of the demo data, taken at v2.9. The current version keeps the same three sections: agents, tasks and finished work.*
 
 ## Get started in three steps
 
