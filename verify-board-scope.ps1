@@ -110,8 +110,8 @@ try {
     foreach ($session in $active.Keys) {
         $others=@(foreach ($other in $active.Keys) { if ($other -ne $session) { $active[$other] } })
         $foreignSummaries=@($summary.Values | Where-Object { $_ -ne $summary[$session] })+@('AlphaDoneSummary','BetaDoneSummary','BetaNativeSummary','WorkDoneSummary')
-        Assert-Frame $frames[$session].Board ($active[$session]+@('v2.14')) ($others+@('ForeignBacklogMarker')) "$session board"
-        Assert-Frame $frames[$session].Background ($active[$session]+@($summary[$session],'v2.14')) ($others+$foreignSummaries+@('BetaDoneSummary' | Where-Object { $session -ne 'space-beta' })) "$session background"
+        Assert-Frame $frames[$session].Board ($active[$session]+@('v2.13')) ($others+@('ForeignBacklogMarker')) "$session board"
+        Assert-Frame $frames[$session].Background ($active[$session]+@($summary[$session],'v2.13')) ($others+$foreignSummaries+@('BetaDoneSummary' | Where-Object { $session -ne 'space-beta' })) "$session background"
         $working=[regex]::Matches($frames[$session].Background,'(?m)^.*\|\s*working[^|]*\|').Count
         if ($working -ne $active[$session].Count) { throw "$session displayed $working workers for $($active[$session].Count) owned jobs. $($frames[$session].Background)" }
         $checks++
@@ -206,6 +206,20 @@ try {
     $global:BoardScopeFixtureWorkers=@($wrapper)
     $metadataLive=Get-BoardWorkers -Scope $scope
     if(@($metadataLive.Active | Where-Object Card -eq 'A2').Count -ne 1){throw 'Live local wrapper metadata missing active job.'}
+    # An orphaned child still mentions the card after its wrapper vanishes.
+    $orphan=New-FixtureWorker 701 ('codex.exe exec "'+$state.cardPath+'"')
+    $orphan.ParentProcessId=700
+    $global:BoardScopeFixtureWorkers=@($orphan)
+    $lost=Get-BoardWorkers -Scope $scope
+    if(@($lost.Active | Where-Object Card -eq 'A2').Count -or ($lost.Finished | Where-Object Card -eq 'A2').State -ne 'stopped'){throw 'Dead local wrapper is still working or lost its stopped status.'}
+    if((Get-Content -Raw (Join-Path $fixture 'logs/exec-A2.state.json') | ConvertFrom-Json).state -ne 'working'){throw 'Rendering rewrote lifecycle evidence.'}
+    $env:HERDR_SESSION='space-alpha'
+    try {
+        $frame=Read-FixtureFrame 'bg-view.ps1' @{}
+        Assert-Frame $frame @('[중단] LegacyMentor') @() 'Orphaned local worker'
+    } finally { $env:HERDR_SESSION=$null }
+    $global:BoardScopeFixtureWorkers=@($wrapper)
+    $checks+=2
     $state.startedAt=[DateTimeOffset]::Now.AddHours(-1).ToString('o')
     Write-Fixture 'logs/exec-A2.state.json' ($state | ConvertTo-Json -Compress)
     if(@((Get-BoardWorkers -Scope $scope).Active | Where-Object Card -eq 'A2').Count){throw 'Reused PID trusted as liveness.'}
@@ -237,7 +251,7 @@ try {
     $row=@($helper.Finished | Where-Object Card -eq 'custom-run')
     if($row.Count -ne 1 -or $row[0].Title -ne 'SharedHelperTitle' -or $row[0].MinutesEstimated){throw 'Shared-card custom RunId lost validated lifecycle/title.'}
     if($row[0].CardRoot -ne (Join-Path $fixture 'logs') -or $row[0].Root -ne $alphaLogs){throw 'Card root and run root were conflated.'}
-    $helperWrapper=New-FixtureWorker 800 ('pwsh.exe -File run-board-worker.ps1 -CardPath "'+$helperState.cardPath+'" -RunId custom-run')
+    $helperWrapper=New-FixtureWorker 800 ('pwsh.exe -File fixture-wrapper.ps1 -CardPath "'+$helperState.cardPath+'" -RunId custom-run')
     $helperWrapper.Name='pwsh.exe'
     $helperChild=New-FixtureWorker 801 'codex.exe exec --json -'
     $helperWrapper.ProcessId=[uint32]800
@@ -358,8 +372,8 @@ try {
     Write-Fixture 'board-remote.ps1' @"
 function Get-BoardRemoteWorkers(`$Scope){
     if(`$Scope.Session -eq 'space-alpha'){
-        `$a=[pscustomobject]@{Card='O1-S1b';Title='RemoteLivePurpose';Agent='codex';State='working';Minutes=4;Remote=`$true;Stale=`$false;Device=@{Name='EXAMPLE-PC'};LogKind='remote'}
-        `$f=[pscustomobject]@{Card='O1-S2b';Title='RemoteFailurePurpose';Agent='codex';State='failed';Minutes=2;MinutesEstimated=`$false;CompletedAt=[DateTimeOffset]::Now;Remote=`$true;Device=@{Name='EXAMPLE-PC'};LogKind='remote'}
+        `$a=[pscustomobject]@{Card='job-S1b';Title='RemoteLivePurpose';Agent='codex';State='working';Minutes=4;Remote=`$true;Stale=`$false;Device=@{Name='FIXTURE-REMOTE'};LogKind='remote'}
+        `$f=[pscustomobject]@{Card='job-S2b';Title='RemoteFailurePurpose';Agent='codex';State='failed';Minutes=2;MinutesEstimated=`$false;CompletedAt=[DateTimeOffset]::Now;Remote=`$true;Device=@{Name='FIXTURE-REMOTE'};LogKind='remote'}
         [pscustomobject]@{Enabled=`$true;Available=`$true;Pending=`$false;Stale=`$false;Active=@(`$a);Finished=@(`$f)}
     }elseif(`$Scope.Session -eq 'space-beta'){
         [pscustomobject]@{Enabled=`$true;Available=`$false;Pending=`$false;Stale=`$true;Active=@();Finished=@()}
@@ -369,11 +383,11 @@ function Get-BoardRemoteWorkers(`$Scope){
     $global:BoardScopeFixtureWorkers=@()
     $env:HERDR_SOCKET_PATH=$null
     $env:HERDR_SESSION='space-alpha'
-    Write-Fixture 'spaces/alpha/logs/backlog.md' '| 991 | O1-S1b DuplicateBacklogMarker | O1-S1b | working |'
+    Write-Fixture 'spaces/alpha/logs/backlog.md' '| 991 | job-S1b DuplicateBacklogMarker | job-S1b | working |'
     $remoteBoard=Read-FixtureFrame 'board.ps1' @{ConfigPath=(Join-Path $fixture 'settings.json')}
     $remoteBg=Read-FixtureFrame 'bg-view.ps1' @{}
     foreach($view in $remoteBoard,$remoteBg){
-        Assert-Frame $view @('원격 1 실행','[Codex · 원격]','RemoteLivePurpose','RemoteFailurePurpose','O1-S1b','[실패]','4m') @('DuplicateBacklogMarker') 'Remote dashboard UI'
+        Assert-Frame $view @('원격 1 실행','[Codex · 원격]','RemoteLivePurpose','RemoteFailurePurpose','job-S1b','[실패]','4m') @('DuplicateBacklogMarker') 'Remote dashboard UI'
     }
     $env:HERDR_SESSION='space-beta'
     $unavailableBoard=Read-FixtureFrame 'board.ps1' @{ConfigPath=(Join-Path $fixture 'settings.json')}

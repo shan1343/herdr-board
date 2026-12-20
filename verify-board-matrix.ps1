@@ -51,15 +51,15 @@ function Assert-Frame($Lines,[int]$Width,[string]$Context){
 try {
     foreach($width in 29,54,79,119){
         $header=Format-BoardTaskHeader $width
-        $row=Format-BoardTaskLine 'working' '[Codex · 원격]' @{Model='gpt-6.2-sol';Effort='medium';WorkerRun=$true;Card='R1'} 'R1 한글 검토' '4m' $width
+        $row=Format-BoardTaskLine 'working' '[Codex · 원격]' @{Model='sol';Effort='medium';WorkerRun=$true;Card='R1'} 'R1 한글 검토' '4m' $width
         $plain=$row -replace $ansi,''
         $positions={param($line) $line=$line -replace $ansi,''; @([regex]::Matches($line,'\|') | ForEach-Object {Get-BoardTextWidth $line.Substring(0,$_.Index)}) -join ','}
         if((& $positions $header) -ne (& $positions $row) -or (Get-BoardTextWidth $row) -gt $width -or ([regex]::Matches($plain,'R1')).Count -gt 1){throw "Task columns do not align at $width"}
         if($width -eq 119 -and ($plain -notmatch 'sol med.*한글 검토.*working.*4m' -or ([regex]::Matches($plain,'R1')).Count -ne 1)){throw 'Task columns lost semantics'}
     }
     $esc=[char]27
-    $coloredSol=Format-BoardModelColored 'gpt-6.2-sol' 'high' 'codex'
-    $coloredAstra=Format-BoardModelColored 'gpt-6.2-astra' 'xhigh' 'codex'
+    $coloredSol=Format-BoardModelColored 'sol' 'high' 'codex'
+    $coloredAstra=Format-BoardModelColored 'gpt-6.3-astra' 'xhigh' 'codex'
     $coloredAgy=Format-BoardModelColored 'Neon' 'high' 'agy'
     if($coloredSol -cne "$esc[36msol$esc[0m $esc[33mhigh$esc[0m" -or
        $coloredAstra -cne "$esc[35mastra$esc[0m $esc[31mxhigh$esc[0m" -or
@@ -75,29 +75,29 @@ try {
     }
     $env:HERDR_SOCKET_PATH=$null
     $env:CODEX_HOME=$fixture
-    # H9e: direction.md displays ONLY '순서:' line between Agents and Tasks, with 1 blank line between sections.
+    # H9e: order.txt displays ONLY '순서:' line between Agents and Tasks, with 1 blank line between sections.
     [void][IO.Directory]::CreateDirectory($logs)
     $global:H3MatrixProcesses=@()
     $global:H3MatrixAgents=@(@{pane_id='test:direction';agent='codex';agent_status='idle'})
-    $directionConfig=@{BoardTitle='Test board';Session='space-fixture-direction';HerdrCommand='Invoke-MatrixHerdr';LogRoot='logs';SharedLogRoot='shared';Agents=@(@{Pane='test:direction';Key='codex';Name='Codex';Role='구현'})}
+    $directionConfig=@{OrderFile='order.txt';BoardTitle='Test board';Session='space-fixture-direction';HerdrCommand='Invoke-MatrixHerdr';LogRoot='logs';SharedLogRoot='shared';Agents=@(@{Pane='test:direction';Key='codex';Name='Codex';Role='구현'})}
     Write-Fixture $configPath ($directionConfig | ConvertTo-Json -Depth 5)
-    $directionPath=Join-Path $fixture 'direction.md'
-    Write-Fixture $directionPath "목표: 숨길 목표`n순서: ① 지원서 → ② 쇼케이스 → ③ SO-101`n지금: 숨길 지금"
+    $directionPath=Join-Path $fixture 'order.txt'
+    Write-Fixture $directionPath "목표: 숨길 목표`n순서: ① 준비 → ② 실행 → ③ 확인`n지금: 숨길 지금"
     $goalFrame=Read-Frame 'board.ps1' @{ConfigPath=$configPath;Once=$true;Width=80;Height=35}
     $goalText=$goalFrame -join "`n"
-    if($goalText -notmatch '(?s)에이전트.*?\n\n순서\n\s*① 지원서 → ② 쇼케이스 → ③ SO-101\n\n작업 0' -or
+    if($goalText -notmatch '(?s)에이전트.*?\n\n순서\n\s*① 준비 → ② 실행 → ③ 확인\n\n작업 0' -or
        $goalText -match '숨길 목표|숨길 지금|목표:' -or $goalText -match '누가\s*\|\s*모델·강도'){
         throw "Room order section or H9e cleanup regressed: $goalText"
     }
     Write-Fixture $directionPath "목표: 목표만 있음`n지금: 지금만 있음"
     $noOrderOnly=Read-Frame 'board.ps1' @{ConfigPath=$configPath;Once=$true;Width=80;Height=35}
-    if('순서' -in $noOrderOnly -or '목표' -in $noOrderOnly){ throw 'Non-order lines in direction.md must be hidden.' }
+    if('순서' -in $noOrderOnly -or '목표' -in $noOrderOnly){ throw 'Non-order lines in order.txt must be hidden.' }
     Write-Fixture $directionPath "`r`n  `r`n"
     $emptyGoal=Read-Frame 'board.ps1' @{ConfigPath=$configPath;Once=$true;Width=80;Height=35}
-    if('순서' -in $emptyGoal -or '목표' -in $emptyGoal){ throw 'Blank direction.md must not reserve an empty section.' }
+    if('순서' -in $emptyGoal -or '목표' -in $emptyGoal){ throw 'Blank order.txt must not reserve an empty section.' }
     [IO.File]::Delete($directionPath)
     $noGoal=Read-Frame 'board.ps1' @{ConfigPath=$configPath;Once=$true;Width=80;Height=35}
-    if('순서' -in $noGoal -or '목표' -in $noGoal){ throw 'Absent direction.md must not change other rooms.' }
+    if('순서' -in $noGoal -or '목표' -in $noGoal){ throw 'Absent order.txt must not change other rooms.' }
     # Unconfigured Edu account history must not create a phantom room agent.
     $directionConfig.CodexEduSessionsPath=$fixture
     $originalAgents=@($directionConfig.Agents)
@@ -119,7 +119,7 @@ try {
     Write-Fixture (Join-Path $logs 'exec-A1-run.log') 'legacy log SECRET_NOT_RENDERED'
     $global:H3MatrixProcesses=@(
         [pscustomobject]@{Name='pwsh.exe';ProcessId=150;ParentProcessId=0;CommandLine=('pwsh.exe -Command "'+(Join-Path $logs 'exec-A1-run.log')+'"');CreationDate=(Get-Date).AddMinutes(-5)},
-        [pscustomobject]@{Name='codex.exe';ProcessId=151;ParentProcessId=150;CommandLine='codex.exe exec -m gpt-6.2-sol -c model_reasoning_effort=high -';CreationDate=(Get-Date).AddMinutes(-4)}
+        [pscustomobject]@{Name='codex.exe';ProcessId=151;ParentProcessId=150;CommandLine='codex.exe exec -m sol -c model_reasoning_effort=high -';CreationDate=(Get-Date).AddMinutes(-4)}
     )
     foreach($case in @(@('A2-run','완료 작업','done',0),@('A3-run','실패 작업','failed',7))){
         $id,$title,$state,$exitCode=$case
@@ -148,19 +148,19 @@ try {
     }
     # H9e: Stale backlog working/blocked entries must be hidden; only fresh blocked shows 1 highlight line.
     $staleBacklogPath=Join-Path $logs 'backlog.md'
-    Write-Fixture $staleBacklogPath "| 81 | 유령 작업 | O1 | working |`n| 91 | 과거 막힘 | O1-OLD | blocked |"
+    Write-Fixture $staleBacklogPath "| 81 | 유령 작업 | lead | working |`n| 91 | 과거 막힘 | job-OLD | blocked |"
     [IO.File]::SetLastWriteTimeUtc($staleBacklogPath,[DateTime]::UtcNow.AddHours(-2))
     $staleBoard=(Read-Frame 'board.ps1' @{ConfigPath=$configPath;Once=$true;Width=110;Height=35}) -join "`n"
     if($staleBoard -match '유령 작업|과거 막힘' -or $staleBoard -notmatch '(?m)^작업 1\r?$'){
         throw "Stale backlog rows leaked into live board: $staleBoard"
     }
-    Write-Fixture $staleBacklogPath "| 92 | 새 판단 필요 | O1-NEW | blocked |"
+    Write-Fixture $staleBacklogPath "| 92 | 새 판단 필요 | job-NEW | blocked |"
     $freshBlockedBoard=(Read-Frame 'board.ps1' @{ConfigPath=$configPath;Once=$true;Width=110;Height=35}) -join "`n"
     if($freshBlockedBoard -notmatch '\[blocked\][^\r\n]*새 판단 필요' -or $freshBlockedBoard -notmatch '작업 1 · blocked 1'){
         throw "Fresh blocked row missing from board: $freshBlockedBoard"
     }
-    $cancelRecord=@{schema=1;session='space-fixture-direction';card='O1-NEW';state='cancelled';at=[DateTimeOffset]::Now.ToString('o')}
-    Write-Fixture (Join-Path $logs 'task-O1-NEW.state.json') ($cancelRecord|ConvertTo-Json -Compress)
+    $cancelRecord=@{schema=1;session='space-fixture-direction';card='job-NEW';state='cancelled';at=[DateTimeOffset]::Now.ToString('o')}
+    Write-Fixture (Join-Path $logs 'task-job-NEW.state.json') ($cancelRecord|ConvertTo-Json -Compress)
     $cancelledBoard=(Read-Frame 'board.ps1' @{ConfigPath=$configPath;Once=$true;Width=110;Height=35}) -join "`n"
     if($cancelledBoard -match '새 판단 필요'){
         throw "Cancelled blocked row still displayed: $cancelledBoard"
@@ -217,7 +217,7 @@ try {
     [Console]::SetOut($originalOut)
     Clear-FixtureLogs
     [IO.File]::Delete($configPath)
-    [IO.File]::Delete((Join-Path $fixture 'direction.md'))
+    [IO.File]::Delete((Join-Path $fixture 'order.txt'))
     [IO.File]::Delete((Join-Path $fixture 'rollout-edu-fixture.jsonl'))
     [IO.Directory]::Delete($fixture)
 }

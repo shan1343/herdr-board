@@ -4,11 +4,13 @@
     [string]$ConfigPath=(Join-Path $PSScriptRoot 'board.config.json'),
     [ValidateRange(1,1000)][int]$Width,
     [ValidateRange(1,1000)][int]$Height,
+    [switch]$NoRemoteProbe,
     [switch]$Demo,
+    [ValidateSet('Auto','Ready','Working','Done','Blocked','Offline')][string]$DemoState='Auto',
     [switch]$Once
 )
 
-$Version='v2.14'
+$Version='v2.13'
 [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
 . "$PSScriptRoot\board-demo.ps1"
 . "$PSScriptRoot\board-render.ps1"
@@ -26,7 +28,6 @@ foreach($key in 'LogRoot','SharedLogRoot','ProjectPath','ClaudeUsageFile','Claud
 }
 $boardSession=$config.Session
 $herdrArgs=@()
-$context=$null
 $workerScope=$null
 $hasConfiguredAgents=$null -ne $config.PSObject.Properties['Agents']
 $logRoot=$config.LogRoot
@@ -43,20 +44,10 @@ if (!$Demo) {
     if (!$env:HERDR_SOCKET_PATH -and $config.HerdrSocketPath -and (!$fromConfig -or $fromConfig -eq $workerScope.Session)) {
         $env:HERDR_SOCKET_PATH=$config.HerdrSocketPath
     }
-    if (!$hasConfiguredAgents) {
-        . "$PSScriptRoot/session-context.ps1"
-        . "$PSScriptRoot/session-registry.ps1"
-        $context=if ($boardSession -or (!$env:HERDR_SESSION -and !$env:HERDR_SOCKET_PATH)) {
-            Get-WorkHerdrContext -Session $workerScope.Session
-        } else { Get-WorkHerdrContext }
-    }
-    if ($boardSession -or $context -or $env:HERDR_SESSION) { $herdrArgs=@('--session',$workerScope.Session) }
+    if($boardSession -or $env:HERDR_SESSION){ $herdrArgs=@('--session',$workerScope.Session) }
 }
-# The room state is the parent of its resolved logs directory, not the project cwd.
-# Resolve once, but read direction.md on every frame so editing it does not restart the board.
-$directionPath=if(!$Demo -and $logRoot -and (Split-Path -Leaf $logRoot) -ieq 'logs'){
-    Join-Path (Split-Path -Parent $logRoot) 'direction.md'
-}
+$directionPath=$config.OrderFile
+if($directionPath -and ![IO.Path]::IsPathRooted($directionPath)){ $directionPath=Join-Path $configFile.DirectoryName $directionPath }
 if(!$Once){ $Host.UI.RawUI.WindowTitle=$config.BoardTitle }
 $esc=[char]27
 $reset="$esc[0m"
@@ -117,61 +108,12 @@ function Format-BoardQuota($Left,$ResetAt,[DateTimeOffset]$Now,[switch]$Weekly){
     }
     $percent=[Math]::Round([double]$Left)
     $color=if($percent -ge 50){32}elseif($percent -ge 20){33}else{31}
-    "$esc[${color}m$percent% left$reset$duration"
+    "$esc[${color}m$percent%$reset$duration"
 }
 function Get-BoardHerdrList([string]$Resource){
     $response=& $config.HerdrCommand @herdrArgs $Resource list 2>$null | Out-String | ConvertFrom-Json -ErrorAction Stop
     if($LASTEXITCODE -ne 0 -or !$response.result){ throw "Herdr $Resource list failed." }
     $response.result
-}
-function Get-BoardRooms {
-    # Every work room's backlog: Work (logs) plus each defined space. The current room is excluded by the caller.
-    $labels=$config.RoomLabels
-    $workLabel=if($labels -and $labels.'work-herdr'){$labels.'work-herdr'}else{'Work'}
-    [pscustomobject]@{Key='work-herdr';Label=$workLabel;Root=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot 'logs'))}
-    foreach($definition in @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'spaces') -Filter '*.json' -File -ErrorAction SilentlyContinue)){
-        $name=$definition.BaseName
-        if($name -match '^(test|roles-|h\d+-|g3-plan-)'){ continue }
-        $root=Join-Path $PSScriptRoot "spaces\$name\logs"
-        if(!(Test-Path -LiteralPath (Join-Path $root 'backlog.md')) -and !(Test-Path -LiteralPath (Join-Path $root 'backlog-done.md'))){ continue }
-        $d=$null
-        try{ $d=Get-Content -LiteralPath $definition.FullName -Raw -Encoding UTF8 | ConvertFrom-Json }catch{}
-        if($d -and $d.Fixture -eq $true){ continue }
-        $label=if($labels -and $labels.$name){$labels.$name}elseif($d -and $d.Label){$d.Label}else{$name}
-        [pscustomobject]@{Key="space-$name";Label=$label;Root=[IO.Path]::GetFullPath($root)}
-    }
-}
-function Get-BoardRoomLeads {
-    # Live lead (지휘) of every other running room, shown as a working row tagged with the room label.
-    $labels=$config.RoomLabels
-    $rooms=@([pscustomobject]@{Key='work-herdr';Label=$(if($labels -and $labels.'work-herdr'){$labels.'work-herdr'}else{'Work'});Registry=(Join-Path $PSScriptRoot 'logs\sessions.json')})
-    foreach($definition in @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'spaces') -Filter '*.json' -File -ErrorAction SilentlyContinue)){
-        $name=$definition.BaseName
-        if($name -match '^(test|roles-|h\d+-|g3-plan-)'){ continue }
-        $registry=Join-Path $PSScriptRoot "spaces\$name\logs\sessions.json"
-        if(!(Test-Path -LiteralPath $registry)){ continue }
-        $d=$null
-        try{ $d=Get-Content -LiteralPath $definition.FullName -Raw -Encoding UTF8 | ConvertFrom-Json }catch{}
-        if($d -and $d.Fixture -eq $true){ continue }
-        $label=if($labels -and $labels.$name){$labels.$name}elseif($d -and $d.Label){$d.Label}else{$name}
-        $rooms+=[pscustomobject]@{Key="space-$name";Label=$label;Registry=$registry}
-    }
-    foreach($room in $rooms){
-        if($workerScope -and $room.Key -eq $workerScope.Session){ continue }
-        if(!(Test-Path -LiteralPath (Join-Path $env:APPDATA "herdr\sessions\$($room.Key)\herdr.sock"))){ continue }
-        try{
-            $plan=Get-Content -LiteralPath $room.Registry -Raw -Encoding UTF8 | ConvertFrom-Json
-            $lead=$plan.Sessions | Where-Object { $_.Id -eq $plan.Lead -and $_.Active -and $_.Pane } | Select-Object -First 1
-            if(!$lead){ continue }
-            $response=& $config.HerdrCommand --session $room.Key agent list 2>$null | Out-String | ConvertFrom-Json -ErrorAction Stop
-            $live=@($response.result.agents) | Where-Object { $_.pane_id -eq $lead.Pane -and $_.agent -eq $lead.Kind } | Select-Object -First 1
-            if(!$live -or $live.agent_status -notin 'working','blocked'){ continue }
-            $title=[string]$live.terminal_title_stripped
-            if(!$title -or $title -match '^(관리자|Administrator)?:?\s*[A-Z]:\\'){ $title='작업 중' }
-            $state=$live.agent_status
-            [pscustomobject]@{Kind=$lead.Kind;Owner=$agentNames[$lead.Kind];State=$state;SourceState=$state;Title="$($lead.Role) · $title";Minutes=$(if($state -eq 'working'){Get-BoardWorkingMinutes "lead:$($room.Key)"});Room=$room.Label;Order=0}
-        }catch{ Write-Verbose "Room lead $($room.Key): $_" }
-    }
 }
 function Get-BoardTaskCancellation([string]$Root,[string]$Card,[string]$Title,[string]$RoomKey){
     if(!$Root -or !$RoomKey){return $false}
@@ -218,8 +160,8 @@ function Get-BoardTaskRows([string]$Backlog,$Workers,$Sessions,$UsageRows,[switc
         $state=if($Completed){'done'}else{$taskStatuses[$cells[3]]}
         if(!$state){ $state=$cells[3] }
         $owner=$cells[2]
-        $sublead=$owner -eq 'O1'
-        $delegated=$owner -match '^O1-[A-Za-z0-9_-]+$'
+        $sublead=$owner -eq 'lead'
+        $delegated=$owner -match '^job-[A-Za-z0-9_-]+$'
         $kind=$null
         $session=$Sessions | Where-Object { $owner -in @($_.Id,$_.ProfileId,$_.Role) } | Select-Object -First 1
         if($session){ $kind=$session.Kind }
@@ -288,12 +230,14 @@ function Get-BoardTaskRows([string]$Backlog,$Workers,$Sessions,$UsageRows,[switc
             $observed=@($Workers.Finished | Where-Object Card -eq $card | Sort-Object CompletedAt -Descending | Select-Object -First 1)
             if($observed.Count -and $observed[0].Remote){$device=[pscustomobject]@{Name='원격'}}
         }
-        [pscustomobject]@{Kind=$kind;Owner=$owner;State=$state;Title=$cells[1];SourceState=$cells[3];Minutes=$minutes;ModelAssigned=[bool]$assignedModel;Model=$(if($assignedModel){$assignedModel}else{$usage.Model});Effort=$(if($assignedEffort){$assignedEffort}else{$usage.Effort});Device=$device;Card=$card;Sublead=$sublead;Delegated=$delegated;CompletedAt=$completedAt;Order=$ordinal;Room=$Room;Root=$RoomRoot;ReportedDone=$reportedDone}
+        [pscustomobject]@{Kind=$kind;Owner=$owner;State=$state;Title=$cells[1];SourceState=$cells[3];Minutes=$minutes;ModelAssigned=[bool]$assignedModel;Model=$(if($assignedModel){$assignedModel}else{$usage.Model});Effort=$(if($assignedEffort){$assignedEffort}else{$usage.Effort});Device=$device;Card=$card;Sublead=$sublead;Delegated=$delegated;CompletedAt=$completedAt;Order=$ordinal;Room=$Room;RoomKey=$RoomKey;Root=$RoomRoot;ReportedDone=$reportedDone}
     }
 }
 function Format-BoardTask($Task){
     $device=if($Task.Remote){'원격'}elseif($Task.Device.Name){$Task.Device.Name}else{Resolve-BoardDevice $Task.Device $config.MachineLabels $machines}
-    $identity=if($Task.Kind -or $Task.Sublead){Format-BoardTaskIdentity $Task.Kind $device -Lead:([bool]$Task.Sublead) -WorkerRun:([bool]$Task.WorkerRun -or (!$Task.Delegated -and $Task.Kind -eq 'codex'))}else{$Task.Owner}
+    $identity=if($Task.RoomLead -and $Task.Kind){ Format-BoardTaskIdentity $Task.Kind $device }
+        elseif($Task.Kind -or $Task.Sublead){Format-BoardTaskIdentity $Task.Kind $device -Lead:([bool]$Task.Sublead) -WorkerRun:([bool]$Task.WorkerRun -or (!$Task.Delegated -and $Task.Kind -eq 'codex'))}
+        else{$Task.Owner}
     $color=if($Task.ReportedDone){"$esc[33m"}else{$stateColors[$Task.State]}
     $state=$Task.State
     $elapsed='—'
@@ -319,9 +263,9 @@ $lastSessions=@()
 $lastAgents=@()
 $herdrMisses=0
 $slowCache=$null
-$roomLeadsCache=$null
 $startedWorking=@{}
-$machines=$null
+$machines=$config.Machines
+$demoClock=[Diagnostics.Stopwatch]::StartNew()
 while($true){
     $size=$Host.UI.RawUI.WindowSize
     $cols=if($Width){$Width}else{$size.Width}
@@ -331,7 +275,14 @@ while($true){
     $now=[DateTimeOffset]::Now
     $workingThisFrame=@{}
 
-    if($Demo){ $data=Get-BoardDemo $now }
+    if($Demo){
+        $phase=$DemoState
+        if($phase -eq 'Auto'){
+            $tick=$demoClock.Elapsed.TotalSeconds % 25
+            $phase=if($Once){'Working'}elseif($tick -lt 5){'Ready'}elseif($tick -lt 15){'Working'}else{'Done'}
+        }
+        $data=Get-BoardDemo $now $phase
+    }
     else{
         $agents=@()
         $herdrOk=$false
@@ -343,82 +294,40 @@ while($true){
             $sessions=$lastSessions
         }elseif($agents.Count){
             $lastAgents=$agents
-            if($hasConfiguredAgents){
+            if(!$hasConfiguredAgents){
+                # A manually opened pane need not have a registry row. Never write
+                # a transient pane or a replacement conversation to the registry.
+                $panes=@()
+                try { $panes=@((Get-BoardHerdrList 'pane').panes) } catch { Write-Verbose "Pane labels: $_" }
+                $sessions=@(foreach($live in $agents){
+                    if($live.agent -notin 'codex','claude','agy'){continue}
+                    $pane=$panes | Where-Object pane_id -eq $live.pane_id | Select-Object -First 1
+                    $role=([string]$pane.label -replace '^[^·]+·\s*','').Trim()
+                    if(!$role){$role=$live.pane_id}
+                    $profile=if($live.agent -eq 'codex' -and $role -match '\bEdu\b|^교육$'){'edu'}else{$live.agent}
+                    [pscustomobject]@{ Id=$live.pane_id; ProfileId=$profile; Kind=$live.agent; Role=$role
+                        Pane=$live.pane_id; TerminalId=$live.terminal_id; Conversation=$live.agent_session.value }
+                })
+                $lastSessions=$sessions
+            }else{
                 $sessions=@(foreach($entry in $config.Agents){
                     $live=$agents | Where-Object pane_id -eq $entry.Pane | Select-Object -First 1
                     if(!$live -or $entry.Key -notin 'claude','codex','agy','edu'){ continue }
                     $kind=if($entry.Key -eq 'edu'){'codex'}else{$entry.Key}
                     [pscustomobject]@{Id=$entry.Pane;ProfileId=$entry.Key;Kind=$kind;Name=$entry.Name;Role=$entry.Role;Pane=$entry.Pane;Conversation=$live.agent_session.value}
                 })
-            }else{
-                $registry=$null
-                try{
-                    $panes=@((Get-BoardHerdrList 'pane').panes)
-                    $registry=Read-WorkRegistry $context
-                    $plan=Get-WorkSessionPlan $context $agents $panes
-                    $activeRows=@($plan.Sessions | Where-Object Active)
-                    $retiredPanes=@($plan.Sessions | Where-Object { !$_.Active -and $_.Pane } | ForEach-Object Pane)
-                    $usedPanes=@{}
-                    foreach($p in $retiredPanes){ $usedPanes[$p]=$true }
-                    $matchedRows=@($activeRows | Where-Object { $_.Pane -and $_.Pane -in $agents.pane_id })
-                    foreach($m in $matchedRows){ $usedPanes[$m.Pane]=$true }
-                    $unmatchedRows=@($activeRows | Where-Object { !$_.Pane -or $_.Pane -notin $agents.pane_id })
-                    $rescued=@{}
-                    foreach($u in $unmatchedRows){
-                        $pool=@($agents | Where-Object { $_.agent -eq $u.Kind -and !$usedPanes[$_.pane_id] })
-                        $picked=$pool | Where-Object { $_.name -and $_.name -in @($u.Id,$u.ProfileId) } | Select-Object -First 1
-                        if(!$picked -and $pool.Count -eq 1 -and @($unmatchedRows | Where-Object Kind -eq $u.Kind).Count -eq 1){ $picked=$pool[0] }
-                        if($picked){
-                            $usedPanes[$picked.pane_id]=$true
-                            $rescued[$u.Id]=$picked
-                        }
-                    }
-                    $sessions=@(foreach($row in $activeRows){
-                        if($row.Pane -and $row.Pane -in $agents.pane_id){ $row }
-                        elseif($rescued.ContainsKey($row.Id)){
-                            $pick=$rescued[$row.Id]
-                            [pscustomobject]@{Id=$row.Id;ProfileId=$row.ProfileId;Kind=$row.Kind;Name=$row.Name;Role=$row.Role;Pane=$pick.pane_id;TerminalId=$pick.terminal_id;Conversation=$pick.agent_session.value}
-                        }else{
-                            [pscustomobject]@{Id=$row.Id;ProfileId=$row.ProfileId;Kind=$row.Kind;Name=$row.Name;Role=$row.Role;Pane=$null;TerminalId=$row.TerminalId;Conversation=$row.Conversation;Offline=$true}
-                        }
-                    })
-                    $lastSessions=$sessions
-                    $moved=@($matchedRows | Where-Object {
-                        $id=$_.Id
-                        $pane=$_.Pane
-                        $registry.Sessions | Where-Object { $_.Active -and $_.Id -eq $id -and $_.Pane -ne $pane }
-                    })
-                    if($moved.Count){ Save-WorkSessionPlan $context $plan }
-                }catch{
-                    Write-Verbose "Session refresh: $_"
-                    $sessions=@($lastSessions | Where-Object {
-                        $previous=$_
-                        $agents | Where-Object { $_.pane_id -eq $previous.Pane -and $_.terminal_id -eq $previous.TerminalId }
-                    })
-                    if(!$sessions.Count){
-                        $sessions=@(foreach($live in $agents){
-                            $saved=if($registry){ $registry.Sessions | Where-Object { $_.Active -and ($_.Pane -eq $live.pane_id -or ($_.Kind -eq $live.agent -and $_.Id -eq $live.name)) } | Select-Object -First 1 }
-                            $role=if($saved -and $saved.Role){$saved.Role}else{'실행 중'}
-                            $id=if($saved){$saved.Id}elseif($live.name){$live.name}else{$live.pane_id}
-                            [pscustomobject]@{Id=$id;ProfileId=$saved.ProfileId;Kind=$live.agent;Name=$saved.Name;Role=$role;Pane=$live.pane_id;TerminalId=$live.terminal_id;Conversation=$live.agent_session.value}
-                        })
-                    }
-                }
+                $lastSessions=$sessions
             }
         }
-        # Agent states are cheap (herdr socket) and refresh every frame; background workers, quota and catalog scans are slow, so reuse them for $SlowRefresh seconds.
-        if(!$slowCache -or [DateTime]::UtcNow -ge $slowCache.At.AddSeconds($SlowRefresh) -or (@($sessions.Id) -join ',') -ne $slowCache.Ids){
-            $cachedMachines=$machines
-            try{ if($context){ $cachedMachines=(Read-WorkJson (Get-WorkCatalogPath $context)).machines } }
-            catch{ Write-Verbose "Machine catalog refresh: $_" }
+        $processKey=@(Get-Process -Name codex,claude,agy -ErrorAction SilentlyContinue | Sort-Object Id | ForEach-Object { "$($_.Id):$($_.StartTime.Ticks)" }) -join ','
+        $processKey+='|'+(@($sessions.Conversation) -join ',')
+        if(!$slowCache -or $slowCache.Key -ne $processKey -or [DateTime]::UtcNow -ge $slowCache.At.AddSeconds($SlowRefresh)){
             $slowCache=[pscustomobject]@{
-                At=[DateTime]::UtcNow; Ids=(@($sessions.Id) -join ',')
                 Workers=(Get-BoardWorkers $logRoot $config.ClaudeSessionsPath $workerScope)
-                Usage=@(Get-BoardUsage $config @($sessions | Where-Object { !$_.Offline }))
-                Machines=$cachedMachines
+                Usage=@(Get-BoardUsage $config $sessions)
+                At=[DateTime]::UtcNow; Key=$processKey
             }
         }
-        $machines=$slowCache.Machines
         $data=[pscustomobject]@{
             Sessions=$sessions; Agents=$agents
             Workers=$slowCache.Workers
@@ -431,16 +340,18 @@ while($true){
     # Remote polling is independent from the slow local snapshot. Merge a new object;
     # never append into the cached worker object on every frame.
     $remoteSnapshot=$null
+    $displayWorkers=$data.Workers
     if(!$Demo){
-        $remoteSnapshot=Get-BoardRemoteWorkers $workerScope
-        if($remoteSnapshot.Enabled -and $remoteSnapshot.Available -and !$remoteSnapshot.Stale){
-            $localWorkers=$data.Workers
-            $data.Workers=[pscustomobject]@{
-                Active=@($remoteSnapshot.Active | Where-Object {$_})+@($localWorkers.Active | Where-Object {$_})
-                Finished=@($localWorkers.Finished | Where-Object {$_})+@($remoteSnapshot.Finished | Where-Object {$_})
-                Pending=$localWorkers.Pending;Jobs=$localWorkers.Jobs;LocalOwners=$localWorkers.LocalOwners;Available=$localWorkers.Available
+            if(!$NoRemoteProbe){$remoteSnapshot=Get-BoardRemoteWorkers $workerScope}
+            if($remoteSnapshot.Enabled -and $remoteSnapshot.Available -and !$remoteSnapshot.Stale){
+                $localWorkers=$data.Workers
+                $data.Workers=[pscustomobject]@{
+                    Active=@($remoteSnapshot.Active | Where-Object {$_})+@($localWorkers.Active | Where-Object {$_})
+                    Finished=@($localWorkers.Finished | Where-Object {$_})+@($remoteSnapshot.Finished | Where-Object {$_})
+                    Pending=$localWorkers.Pending;Jobs=$localWorkers.Jobs;LocalOwners=$localWorkers.LocalOwners;Available=$localWorkers.Available
+                }
             }
-        }
+            $displayWorkers=$data.Workers
     }
     $header="현황판  $($now.ToString('HH:mm'))"
     $gap=$w-(Get-BoardTextWidth $header)-$Version.Length
@@ -448,100 +359,103 @@ while($true){
     $lines=[Collections.Generic.List[string]]::new()
     $lines.Add("$esc[1;97;48;2;233;84;32m$header$reset$versionLabel")
     $lines.Add('')
-    $lines.Add("${bold}에이전트$reset")
-    $agentStart=$lines.Count
-    $accounts=@{}
-    $backgroundCounts=@{}
-    foreach($worker in $data.Workers.Active){ $backgroundCounts[$worker.Agent]++ }
-    $shownPlatforms=@{}
-    foreach($session in $data.Sessions){
-        $live=if(!$session.Offline){ $data.Agents | Where-Object pane_id -eq $session.Pane | Select-Object -First 1 }
-        if($session.Offline -or !$live){
-            # A configured but never-started slot is not an agent window.
-            if(!$session.Conversation){continue}
-            $activity="$esc[31m꺼짐$reset"
+    $section="$esc[1;36m"
+    if($Demo -and $phase -eq 'Offline'){ $remoteSnapshot=[pscustomobject]@{Enabled=$true;Available=$false} }
+    if(!$Demo -and !$herdrOk){ $lines.Add("$muted Herdr 연결 대기$reset") }
+    $agentRows=0
+    if($data.Sessions.Count){
+        $lines.Add("${bold}에이전트 · 남은 한도$reset")
+        $agentStart=$lines.Count
+        $accounts=@{}
+        $eduWorkers=@($data.Workers.Active | Where-Object Account -eq 'edu').Count
+        $eduSessionLive=@($data.Sessions | Where-Object { !$_.Offline -and $_.Pane -in $data.Agents.pane_id -and ($_.ProfileId -eq 'edu' -or $_.Id -match '^edu(?:-|$)' -or $_.Role -match '^(교육|Edu)$') }).Count
+        $eduSeparate=($eduSessionLive -gt 0) -or (!$Demo -and $config.CodexEduSessionsPath -and $eduWorkers -gt 0)
+        $backgroundCounts=@{}
+        foreach($worker in $data.Workers.Active){
+            if($eduSeparate -and $worker.Agent -eq 'codex' -and $worker.Account -eq 'edu'){ continue }
+            $backgroundCounts[$worker.Agent]++
+        }
+        $shownPlatforms=@{}
+        foreach($session in $data.Sessions){
+            $live=if(!$session.Offline){ $data.Agents | Where-Object pane_id -eq $session.Pane | Select-Object -First 1 }
+            $isEduSession=($session.ProfileId -eq 'edu' -or $session.Id -match '^edu(?:-|$)' -or $session.Role -match '^(교육|Edu)$')
+            if($session.Offline -or !$live){
+                # A configured but never-started slot is not an agent window.
+                if(!$session.Conversation){continue}
+                $name=if($session.Name){ $session.Name }else{ $agentNames[$session.Kind] }
+                $activity="$esc[31m꺼짐$reset"
+                $lines.Add((Format-BoardRow $name $session.Kind $session.Role '' $activity))
+                $lines.Add("   $muted—$reset")
+                continue
+            }
+            $runs=@()
+            $state=if($live.agent_status -in 'working','blocked','done'){$live.agent_status}else{'idle'}
+            $activity="$($stateColors[$state])$state$reset"
+            $backgroundCount=if($isEduSession){ $eduWorkers }else{ $backgroundCounts[$session.Kind] }
+            $platformKey=if($isEduSession){ 'codex-edu' }else{ $session.Kind }
+            if($backgroundCount -and !$shownPlatforms[$platformKey]){
+                $activity="$($stateColors.working)working$reset · 백그라운드 $backgroundCount"
+                if(!$Demo){
+                    $runs=@($data.Workers.Active | Where-Object {$_.Agent -eq $session.Kind -and ($_.Account -eq 'edu') -eq $isEduSession})
+                    $elapsed=($runs | Measure-Object Minutes -Maximum).Maximum
+                    $activity+=" · $(Format-BoardElapsed $elapsed)"
+                }
+            }elseif($state -eq 'working'){
+                $activity+=" · $(Format-BoardElapsed (Get-BoardWorkingMinutes "agent:$($session.Pane)"))"
+            }
+            if($state -eq "blocked"){ $activity="$esc[31m입력 필요$reset" }
+            $shownPlatforms[$platformKey]=$true
             $name=if($session.Name){ $session.Name }else{ $agentNames[$session.Kind] }
             $lines.Add((Format-BoardRow $name $session.Kind $session.Role '' $activity))
-            $lines.Add("   $muted—$reset")
-            continue
+            $usage=$data.Usage | Where-Object Id -eq $session.Id | Select-Object -First 1
+            $account=$usage.Account
+            if(!$account -and $session.Kind -eq 'codex'){ $account='codex-default' }
+            $detail=Format-BoardModel $usage.Model $usage.Effort $session.Kind
+            if($runs.Count){
+                $runModels=@($runs | ForEach-Object {Format-BoardModel $_.Model $_.Effort $_.Agent} | Select-Object -Unique)
+                $detail="일꾼 $($runModels -join ', ')"
+            }
+            if(!$account -or !$accounts[$account]){
+                if($account){ $accounts[$account]=$true }
+                $five=Format-BoardQuota $usage.FiveLeft $usage.FiveReset $now
+                $week=Format-BoardQuota $usage.WeekLeft $usage.WeekReset $now -Weekly
+                $detail+=" · 5시간 $five · 주간 $week"
+            }
+            $lines.Add("   $detail")
         }
-        $state=if($live.agent_status -in 'working','blocked','done'){$live.agent_status}else{'idle'}
-        $activity="$($stateColors[$state])$state$reset"
-        $backgroundCount=$backgroundCounts[$session.Kind]
-        if($backgroundCount -and !$shownPlatforms[$session.Kind]){
-            $activity="$($stateColors.working)working$reset · bg $backgroundCount"
-        }elseif($state -eq 'working'){
-            $activity+=" · $(Format-BoardElapsed (Get-BoardWorkingMinutes "agent:$($session.Pane)"))"
-        }
-        if($state -eq "blocked"){ $activity="$esc[31m입력 필요$reset" }
-        $shownPlatforms[$session.Kind]=$true
-        $name=if($session.Name){ $session.Name }else{ $agentNames[$session.Kind] }
-        $lines.Add((Format-BoardRow $name $session.Kind $session.Role '' $activity))
-        $usage=$data.Usage | Where-Object Id -eq $session.Id | Select-Object -First 1
-        $account=$usage.Account
-        if(!$account -and $session.Kind -eq 'codex'){ $account='codex-default' }
-        $detail=Format-BoardModel $usage.Model $usage.Effort $session.Kind
-        if(!$account -or !$accounts[$account]){
-            if($account){ $accounts[$account]=$true }
-            $five=Format-BoardQuota $usage.FiveLeft $usage.FiveReset $now
-            $week=Format-BoardQuota $usage.WeekLeft $usage.WeekReset $now -Weekly
-            $detail+=" · 5h $five · wk $week"
-        }
-        $lines.Add("   $detail")
+        $agentRows=$lines.Count-$agentStart
     }
-    # Global Edu credit history is not evidence of a session in this room.
-    $eduWorkers=@($data.Workers.Active | Where-Object Account -eq 'edu').Count
-    $eduSessionLive=@($data.Sessions | Where-Object { !$_.Offline -and $_.Pane -in $data.Agents.pane_id -and ($_.ProfileId -eq 'edu' -or $_.Id -match '^edu(?:-|$)' -or $_.Role -match '^(교육|Edu)$') }).Count
-    if(!$Demo -and $config.CodexEduSessionsPath -and $eduWorkers -gt 0 -and !$eduSessionLive){
-        $edu=Get-BoardCodexEduCredits $config.CodexEduSessionsPath
-        if($edu){
-            $credit=if($edu.Unlimited){'무제한'}elseif($null -ne $edu.Balance){"잔액 $([Math]::Floor($edu.Balance))"}elseif($edu.HasCredits){'있음'}else{"$esc[31m소진$reset"}
-            $seen=if($edu.CapturedAt){" · $($edu.CapturedAt.ToLocalTime().ToString('MM-dd HH:mm')) 기준"}else{''}
-            $eduActivity="$($stateColors.working)working$reset · bg $eduWorkers"
-            $lines.Add((Format-BoardRow 'Codex' 'codex' 'Edu 계정' '' $eduActivity))
-            $lines.Add("   $(Format-BoardModel $edu.Model $edu.Effort) · 크레딧 $credit$muted$seen$reset")
-        }
-    }
-    $agentRows=$lines.Count-$agentStart
-    if($directionPath){
+    if(!$Demo -and $directionPath){
         $orderLines=@((Read-BoardUsageText $directionPath) -split '\r?\n' | ForEach-Object { Clean-BoardText $_ } | Where-Object { $_ -match '^순서\s*:' })
         if($orderLines.Count){
             $lines.Add('')
-            $lines.Add("${bold}순서$reset")
+            $lines.Add("${section}순서$reset")
             $orderText=($orderLines[0] -replace '^순서\s*:\s*','').Trim()
             if(!$orderText){ $orderText=$orderLines[0] }
             if((Get-BoardTextWidth "  $orderText") -le $w){
                 $lines.Add("  $orderText")
             }else{
-                $parts=@($orderText -split '\s*→\s*')
-                $cur='  '+$parts[0]
-                $wrapped=[Collections.Generic.List[string]]::new()
-                for($pi=1;$pi -lt $parts.Count;$pi++){
-                    $cand="$cur → $($parts[$pi])"
-                    if((Get-BoardTextWidth $cand) -le $w){ $cur=$cand }
-                    else{ $wrapped.Add($cur); $cur="  → $($parts[$pi])" }
+                # Keep every step. Wrap on whitespace, even within a long step.
+                $cur='  '
+                foreach($word in ($orderText -split '\s+')){
+                    $cand=if($cur.Trim()){"$cur $word"}else{"  $word"}
+                    if($cur.Trim() -and (Get-BoardTextWidth $cand) -gt $w){
+                        $lines.Add($cur)
+                        $cur="  $word"
+                    }else{ $cur=$cand }
                 }
-                $wrapped.Add($cur)
-                foreach($wl in ($wrapped | Select-Object -First 2)){ $lines.Add($wl) }
+                $lines.Add($cur)
             }
         }
     }
-    $roomLeads=@()
-    if(!$Demo -and $config.ShareRooms -eq $true){
-        $leadsTtl=[Math]::Min($SlowRefresh,15)
-        if(!$roomLeadsCache -or [DateTime]::UtcNow -ge $roomLeadsCache.At.AddSeconds($leadsTtl)){
-            $roomLeadsCache=[pscustomobject]@{At=[DateTime]::UtcNow;Rows=@(Get-BoardRoomLeads)}
-        }
-        $roomLeads=@($roomLeadsCache.Rows | Where-Object { $_ -and $_.State -eq 'working' })
-    }
     $currentRoomKey=if($workerScope){$workerScope.Session}else{'work-herdr'}
     $liveTasks=@(
-        foreach($worker in @($data.Workers.Active | Where-Object { $_ })){
+        foreach($worker in @($displayWorkers.Active | Where-Object { $_ })){
             if(!$Demo -and !$worker.Remote -and !$worker.Pid){ continue }
             $kind=if($worker.Agent -in 'claude','codex','agy'){$worker.Agent}else{'codex'}
-            [pscustomobject]@{Kind=$kind;Owner=$(if($worker.Account -eq 'edu'){'Edu'}else{$agentNames[$kind]});State='working';Title=$worker.Title;Minutes=$worker.Minutes;Model=$worker.Model;Effort=$worker.Effort;Device=$worker.Device;Card=$worker.Card;Root=$worker.Root;Remote=$worker.Remote;Stale=$worker.Stale;Pid=$worker.Pid;WorkerRun=$true;Order=0}
+            [pscustomobject]@{Kind=$kind;Owner=$(if($worker.Account -eq 'edu'){'Edu'}else{$agentNames[$kind]});State='working';Title=$worker.Title;Minutes=$worker.Minutes;Model=$worker.Model;Effort=$worker.Effort;Device=$worker.Device;Card=$worker.Card;CardId=$worker.CardId;RoomKey=$worker.RoomKey;Root=$worker.Root;Remote=$worker.Remote;Stale=$worker.Stale;Pid=$worker.Pid;WorkerRun=$true;Order=0}
         }
-    )+$roomLeads
+    )
 
     $workerFinished=@($data.Workers.Finished | Where-Object { $_ })
     $activeCardSet=@{}
@@ -586,12 +500,16 @@ while($true){
         $backlogItem=Get-Item -LiteralPath (Join-Path $logRoot 'backlog.md') -ErrorAction SilentlyContinue
         $backlogFresh=($backlogItem -and [DateTimeOffset]$backlogItem.LastWriteTimeUtc -ge $blockedCutoff)
         foreach($bRow in @(Get-BoardTaskRows $data.Backlog $data.Workers $data.Sessions $data.Usage -RoomKey $currentRoomKey | Where-Object { $_.State -eq 'blocked' })){
+            $hasCardFile=$false
             $cardFresh=$false
             if($bRow.Card){
                 $cf=Get-Item -LiteralPath (Join-Path $logRoot "card-$($bRow.Card).md") -ErrorAction SilentlyContinue
-                if($cf -and [DateTimeOffset]$cf.LastWriteTimeUtc -ge $blockedCutoff){ $cardFresh=$true }
+                if($cf){
+                    $hasCardFile=$true
+                    if([DateTimeOffset]$cf.LastWriteTimeUtc -ge $blockedCutoff){ $cardFresh=$true }
+                }
             }
-            if(!$backlogFresh -and !$cardFresh){ continue }
+            if(($hasCardFile -and !$cardFresh) -or (!$hasCardFile -and !$backlogFresh)){ continue }
             if($bRow.Card -and $activeCardSet.ContainsKey($bRow.Card)){ continue }
             if($bRow.Card -and $latestByCard.ContainsKey($bRow.Card) -and $latestByCard[$bRow.Card].State -eq 'done'){ continue }
             $bKey="backlog:$($bRow.Card):$($bRow.Title)"
@@ -601,16 +519,40 @@ while($true){
             }
         }
     }
-    if(!$Demo -and !$Once -and $newBlocked.Count -and $config.HerdrCommand){
-        $null=Send-BoardBlockedAlerts $logRoot $newBlocked $config.HerdrCommand $herdrArgs $now
-    }
-
-    $workerDoneRows=@(foreach($worker in $workerFinished){
+    $displayBlocked=@($newBlocked)
+    $workerDoneRows=@(foreach($worker in $displayWorkers.Finished){
         $kind=if($worker.Agent -in 'claude','codex','agy'){$worker.Agent}else{'codex'}
-        [pscustomobject]@{Kind=$kind;Owner=$agentNames[$kind];State=$worker.State;Title=$worker.Title;Card=$worker.Card;Root=$worker.Root;Device=$worker.Device;Remote=$worker.Remote;Minutes=$worker.Minutes;MinutesEstimated=$worker.MinutesEstimated;CompletedAt=$worker.CompletedAt;Model=$worker.Model;Effort=$worker.Effort;Reason=$worker.Reason;WorkerRun=$true;Order=0}
+        [pscustomobject]@{Kind=$kind;Owner=$agentNames[$kind];State=$worker.State;Title=$worker.Title;Card=$worker.Card;CardId=$worker.CardId;RoomKey=$(if($worker.RoomKey){$worker.RoomKey}else{$currentRoomKey});Root=$worker.Root;Device=$worker.Device;Remote=$worker.Remote;Minutes=$worker.Minutes;MinutesEstimated=$worker.MinutesEstimated;CompletedAt=$worker.CompletedAt;Model=$worker.Model;Effort=$worker.Effort;Reason=$worker.Reason;WorkerRun=$true;Order=0}
     })
     $backlogDoneRows=@(Get-BoardTaskRows $data.Done $data.Workers $data.Sessions -Completed -RoomKey $currentRoomKey)
-    $allDone=@($workerDoneRows+$backlogDoneRows | Where-Object { $_ -and $_.CompletedAt } | Sort-Object CompletedAt,Order -Descending)
+    # A completion backlog entry is a report of the card run, not a separate run.
+    $workerCardKeys=@{}
+    foreach($row in $workerDoneRows){
+        $cardId=if($row.CardId){$row.CardId}else{$row.Card}
+        if($cardId){$workerCardKeys["$($row.RoomKey)|$cardId"]=$true}
+    }
+    $backlogDoneRows=@($backlogDoneRows|Where-Object {!$_.Card -or !$workerCardKeys.ContainsKey("$($_.RoomKey)|$($_.Card)")})
+    $sortedDone=@($workerDoneRows+$backlogDoneRows | Where-Object { $_ -and $_.CompletedAt } | Sort-Object @{Expression={$_.CompletedAt};Descending=$true},@{Expression={if($_.WorkerRun){0}else{1}};Ascending=$true},@{Expression={$_.Order};Descending=$true})
+    $seenDoneCards=@{}
+    $seenDoneTitles=@{}
+    $seenDoneCodes=@{}
+    $allDone=@(foreach($dRow in $sortedDone){
+        $dCard=if($dRow.CardId){$dRow.CardId}else{$dRow.Card}
+        $dCardBase=if($dCard){ ($dCard -replace '(?i)-(?:r\d+|retry[\w-]*|worker\d+)$','').ToLowerInvariant() }else{ $null }
+        $dCleanTitle=Clean-BoardText $dRow.Title
+        $dNormTitle=($dCleanTitle -replace '[\s—–·:\-]+',' ').Trim().ToLowerInvariant()
+        $dCodeKey=$null
+        if($dCleanTitle -cmatch '^(?:(?:EDU|WAV|HB|HR)\s+)?(?:V\d+(?:-[A-Z0-9]+)?|[A-Z]{1,4}\d+[A-Z]?(?:-[A-Z0-9]+)?)(?=[\s—–·:\-]|$)'){
+            $dCodeKey="$($dRow.Kind)|$(($Matches[0] -replace '\s+',' ').ToUpperInvariant())"
+        }
+        if($dCardBase -and $seenDoneCards.ContainsKey($dCardBase)){ continue }
+        if($dNormTitle -and $seenDoneTitles.ContainsKey($dNormTitle)){ continue }
+        if($dCodeKey -and $seenDoneCodes.ContainsKey($dCodeKey) -and [Math]::Abs(($seenDoneCodes[$dCodeKey]-$dRow.CompletedAt).TotalHours) -le 2){ continue }
+        if($dCardBase){ $seenDoneCards[$dCardBase]=$true }
+        if($dNormTitle){ $seenDoneTitles[$dNormTitle]=$true }
+        if($dCodeKey){ $seenDoneCodes[$dCodeKey]=$dRow.CompletedAt }
+        $dRow
+    })
     $recentDone=@($allDone | Select-Object -First 5)
 
     $lines.Add('')
@@ -622,22 +564,27 @@ while($true){
         }elseif($remoteSnapshot.Pending -and !$remoteSnapshot.Error){"$muted · 원격 조회 중$reset"}
         else{"$muted · 원격 조회 지연/실패$reset"}
     }else{''}
-    $blockedBadge=if($newBlocked.Count){" $esc[1;31m· blocked $($newBlocked.Count)$reset"}else{''}
-    $taskHeader="$($bold)작업 $($liveTasks.Count)$reset$blockedBadge$workerFailNote$remoteNote"
+    $blockedBadge=if($displayBlocked.Count){" $esc[1;31m· blocked $($displayBlocked.Count)$reset"}else{''}
+    $taskHeader="${section}작업 $($liveTasks.Count)$reset$blockedBadge$workerFailNote$remoteNote"
     $lines.Add($taskHeader)
     $taskStart=$lines.Count
     foreach($task in $liveTasks){ $lines.Add((Format-BoardTask $task)) }
-    foreach($blk in $newBlocked){ $lines.Add((Format-BoardBlockedLine $blk.CardLabel $blk.Reason $w)) }
-    if(!$liveTasks.Count -and !$newBlocked.Count){ $lines.Add("  ${muted}실행 중인 일꾼 없음$reset") }
+    foreach($blk in @($displayBlocked | Where-Object { !$_.Tag })){ $lines.Add((Format-BoardBlockedLine $blk.CardLabel $blk.Reason $w)) }
+    if(!$liveTasks.Count -and !$displayBlocked.Count){ $lines.Add("  ${muted}실행 중인 일꾼 없음$reset") }
 
     $lines.Add('')
-    $footer="$($bold)끝낸 일 $($recentDone.Count)$reset"
+    $footer="${section}끝낸 일 $($recentDone.Count)$reset"
     $lines.Add($footer)
-    foreach($task in $recentDone){
+    $doneRows=foreach($task in $recentDone){
         $device=if($task.Remote){'원격'}elseif($task.Device.Name){$task.Device.Name}else{Resolve-BoardDevice $task.Device $config.MachineLabels $machines}
         $identity=if($task.Kind){Format-BoardTaskIdentity $task.Kind $device -WorkerRun:([bool]$task.WorkerRun -or $task.Kind -eq 'codex')}else{$task.Owner}
-        $lines.Add((Format-BoardDoneLine $identity $task.Title $task.CompletedAt $task.State $w))
+        $tag=$task.Room
+        $doneTitle=if($tag){"[$tag] $($task.Title)"}else{$task.Title}
+        [pscustomobject]@{Identity=$identity;Title=$doneTitle;At=$task.CompletedAt;State=$task.State}
     }
+    # 누가 칸은 실제로 보이는 이름 중 가장 긴 것에 맞춘다(짧은 이름 뒤 긴 빈칸 방지).
+    $doneOwnerW=(@($doneRows | ForEach-Object { Get-BoardTextWidth (Format-BoardCompactIdentity (Clean-BoardText $_.Identity) $w -Done) }) + 1 | Measure-Object -Maximum).Maximum
+    foreach($row in @($doneRows)){ $lines.Add((Format-BoardDoneLine $row.Identity $row.Title $row.At $row.State $w -OwnerWidth $doneOwnerW)) }
     $startedWorking=$workingThisFrame
     if((!$Once -or $Height) -and $rows -gt 0){
         $limit=[Math]::Max(1,$rows-1)
@@ -646,7 +593,7 @@ while($true){
         if($doneToRemove){ $lines.RemoveRange($lines.Count-$doneToRemove,$doneToRemove) }
         if($lines.Count -gt $limit -and $agentRows){
             $remove=[Math]::Min($agentRows,2*[int][Math]::Ceiling(($lines.Count-$limit)/2))
-            $lines.RemoveRange($agentStart-1+$agentRows-$remove,$remove)
+            $lines.RemoveRange($agentStart+$agentRows-$remove,$remove)
         }
         if($lines.Count -gt $limit){
             for($i=$lines.Count-1; $i -ge 0 -and $lines.Count -gt $limit; $i--){
@@ -661,19 +608,27 @@ while($true){
                 $insertAt=$footIndex-$remove
                 $lines.RemoveRange($insertAt,$remove)
                 $hidden=$liveTasks.Count-($taskRows-$remove)
-                if($lines.Count -lt $limit -and $hidden -gt 0){ $lines.Insert($insertAt,"$muted… 외 ${hidden}개 작업 (창 확대)$reset") }
+                if($hidden -gt 0){ $lines.Insert($insertAt,"$muted… 외 ${hidden}개 작업 (창 확대)$reset") }
             }
             if($lines.Count -gt $limit){
+                $titleLine=$lines[0]
                 $lines.Clear()
-                if($limit -gt 1){$lines.Add("$esc[1;97;48;2;233;84;32m$header$reset$versionLabel")}
+                if($limit -gt 1){$lines.Add($titleLine)}
                 $lines.Add($taskHeader)
                 if($lines.Count -lt $limit){$lines.Add("$muted… 외 $($liveTasks.Count)개 작업 (창 확대)$reset")}
             }
         }
     }
 
-    $frame=@($lines | ForEach-Object { Fit-BoardLine $_ $w })
+    # A frame can take a minute to build; fit it to the window size at draw time, not at frame start.
+    $drawSize=$Host.UI.RawUI.WindowSize
+    $drawW=if($Width -or $drawSize.Width -le 0){$w}else{[Math]::Min($w,[Math]::Max(1,$drawSize.Width-1))}
+    $frame=@($lines | ForEach-Object { Fit-BoardLine $_ $drawW })
+    if(!$Height -and $drawSize.Height -gt 1 -and $frame.Count -ge $drawSize.Height){ $frame=@($frame | Select-Object -First ($drawSize.Height-1)) }
     if($Once){ [Console]::Write(($frame -join [Environment]::NewLine)); break }
+    # A resize reflows the old frame into scrollback; clear screen and scrollback on the first frame and after each resize.
+    if(!$lastDrawSize -or $lastDrawSize.Width -ne $drawSize.Width -or $lastDrawSize.Height -ne $drawSize.Height){ [Console]::Write("$esc[2J$esc[3J") }
+    $lastDrawSize=$drawSize
     Write-BoardFrame $frame
     $refreshAt=[DateTime]::UtcNow.AddSeconds($Refresh)
     do{

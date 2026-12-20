@@ -118,34 +118,40 @@ function Get-BoardCardRoom($Scope,[string]$Root,[string]$Card) {
     if ($owners.Count -gt 1) { return '?' }
 }
 
-function Resolve-BoardJobCard([string]$Root,[string]$Id,$Cards) {
-    $exact=@($Cards | Where-Object { $_.BaseName -eq "card-$Id" })
+function Resolve-BoardJobCard([string]$Root,[string]$Id,$Cards,[hashtable]$CardsByBaseName) {
+    # The optional case-insensitive BaseName index gives the same exact matches without rescanning every card.
+    $exact=if($CardsByBaseName){@($CardsByBaseName["card-$Id"] | Where-Object { $_ })}else{@($Cards | Where-Object { $_.BaseName -eq "card-$Id" })}
     if ($exact.Count -eq 1) { return $exact[0] }
-    $prompt=Read-BoardUsageText (Join-Path $Root "exec-$Id.prompt.txt")
+    $promptPath=Join-Path $Root "exec-$Id.prompt.txt"
+    $prompt=if([IO.File]::Exists($promptPath)){Read-BoardUsageText $promptPath}
     if ($prompt) {
         $normalized=$prompt.Replace('/','\')
-        $referenced=@($Cards | Where-Object {
-            $normalized -match ('(?i)(?<![\w\\:])'+[regex]::Escape($_.FullName.Replace('/','\'))+'(?=[\s`"'']|$)')
-        })
+        # A plain substring check skips cards the path regex cannot match.
+        $referenced=@(@($Cards).Where({
+            $cardPath=$_.FullName.Replace('/','\')
+            $normalized.IndexOf($cardPath,[StringComparison]::OrdinalIgnoreCase) -ge 0 -and
+            $normalized -match ('(?i)(?<![\w\\:])'+[regex]::Escape($cardPath)+'(?=[\s`"'']|$)')
+        }))
         if ($referenced.Count -eq 1) { return $referenced[0] }
         if ($referenced.Count -gt 1) { return '?' }
     }
     $prefix=$Id -replace '(?i)-retry(?:-?\d+)?$',''
-    $prefixed=@($Cards | Where-Object { $_.BaseName.StartsWith("card-$prefix-",[StringComparison]::OrdinalIgnoreCase) })
+    $prefixed=@(@($Cards).Where({ $_.BaseName.StartsWith("card-$prefix-",[StringComparison]::OrdinalIgnoreCase) }))
     if ($prefixed.Count -eq 1) { return $prefixed[0] }
     if ($prefixed.Count -gt 1) { return '?' }
 }
 
-function Read-BoardWorkerState($Scope,[string]$Root,[string]$Id,[string]$CardPath,[string]$Room,$Logs) {
+function Read-BoardWorkerState($Scope,[string]$Root,[string]$Id,[string]$CardPath,[string]$Room,$Logs,[hashtable]$ProcessIndex,$SnapshotAt) {
     if (!$CardPath -or $Room -eq '?') { return }
     $text=Read-BoardUsageText (Join-Path $Root "exec-$Id.state.json")
     if (!$text) { return }
     try { $state=ConvertFrom-Json -InputObject $text -ErrorAction Stop } catch { return }
+    $wrapperId=0
     if ($state.schema -ne 1 -or $state.machine -ne [Environment]::MachineName -or
         $state.session -ne $Room -or $state.state -notin 'working','done','failed','blocked' -or
         $state.card -ne ([IO.Path]::GetFileNameWithoutExtension($CardPath).Substring(5)) -or
         (ConvertTo-BoardPath $state.cardPath) -ne (ConvertTo-BoardPath $CardPath) -or
-        $state.wrapperPid -notmatch '^\d+$' -or [long]$state.wrapperPid -le 0) { return }
+        ![int]::TryParse([string]$state.wrapperPid,[ref]$wrapperId) -or $wrapperId -le 0) { return }
     $started=ConvertTo-BoardUsageDate $state.startedAt
     $finished=ConvertTo-BoardUsageDate $state.finishedAt
     if ($state.state -eq 'blocked' -and $state.decisionPending -ne $true) { return }
@@ -155,6 +161,30 @@ function Read-BoardWorkerState($Scope,[string]$Root,[string]$Id,[string]$CardPat
             $null -eq $state.exitCode -or $state.exitCode -notmatch '^-?\d+$' -or
             ($state.state -eq 'done' -and [long]$state.exitCode -ne 0) -or
             ($state.state -eq 'failed' -and [long]$state.exitCode -eq 0)) { return }
+    }
+    # A worker launched after collection cannot be absent from that snapshot yet.
+    if ($state.state -eq 'working' -and (!$SnapshotAt -or $started -le $SnapshotAt)) {
+        $created=$null
+        if ($null -ne $ProcessIndex) {
+            $wrapper=$ProcessIndex[[long]$wrapperId]
+            if (!$wrapper) { $state.state='stopped' } else { $created=$wrapper.CreationDate }
+        } else {
+            # Standalone readers have no shared CIM snapshot. Only a confirmed
+            # missing PID establishes death; access errors leave liveness unknown.
+            $process=$null
+            try {
+                $process=[Diagnostics.Process]::GetProcessById($wrapperId)
+                $created=$process.StartTime
+            } catch [ArgumentException] { $state.state='stopped' } catch {} finally {
+                if ($process) { $process.Dispose() }
+            }
+        }
+        if ($created) {
+            $expected=ConvertTo-BoardUsageDate $state.wrapperStartedAt
+            if ($expected) {
+                if ([Math]::Abs(($created-$expected.LocalDateTime).TotalMilliseconds) -gt 2) { $state.state='stopped' }
+            } elseif ([Math]::Abs(($created-$started.LocalDateTime).TotalSeconds) -gt 10) { $state.state='stopped' }
+        }
     }
     if($state.PSObject.Properties['model'] -and [string]$state.model -notmatch '^[A-Za-z0-9][A-Za-z0-9./:_-]{0,127}$'){$state.model=$null}
     if($state.PSObject.Properties['effort'] -and $state.effort -notin 'minimal','low','medium','high','xhigh','max','ultra'){$state.effort=$null}
@@ -224,7 +254,7 @@ function Get-BoardRolloutRoom($Scope,[string]$Thread,[IO.FileInfo]$EventLog) {
     $rollout.Room
 }
 
-function Get-BoardWorkerLogIndex($Scope) {
+function Get-BoardWorkerLogIndex($Scope,[hashtable]$ProcessIndex,$SnapshotAt) {
     $roots=@($Scope.LogRoot,$Scope.SharedLogRoot)+@($Scope.Roots.Keys)
     $knownCards=@{}
     foreach($allowedRoot in ($roots | Select-Object -Unique)){
@@ -239,10 +269,14 @@ function Get-BoardWorkerLogIndex($Scope) {
             ($_.Name -match '^exec-[\w-]+\.state\.json$') -or
             ($_.Extension -eq '.md' -and $_.BaseName -match '^card-[\w-]+$')
         })
+        # The card list is the same for every group in this root; build it and its name index once.
+        $rootCards=@($files | Where-Object Extension -eq '.md')
+        $rootCardsByName=@{}
+        foreach ($rootCard in $rootCards) { if (!$rootCardsByName.ContainsKey($rootCard.BaseName)) { $rootCardsByName[$rootCard.BaseName]=@() }; $rootCardsByName[$rootCard.BaseName]+=@($rootCard) }
         foreach ($group in ($files | Group-Object { $_.Name -replace '^(?:exec-|card-)','' -replace '\.(?:state\.json|log|jsonl|md)$','' })) {
             $card=$group.Name
             $logs=@($group.Group | Where-Object Extension -in '.log','.jsonl')
-            $cardFile=Resolve-BoardJobCard $root $card @($files | Where-Object Extension -eq '.md')
+            $cardFile=Resolve-BoardJobCard $root $card $rootCards $rootCardsByName
             $sidecarFile=$group.Group | Where-Object Name -eq "exec-$card.state.json" | Select-Object -First 1
             $sidecar=$null
             if($sidecarFile){try{$sidecar=ConvertFrom-Json -InputObject (Read-BoardUsageText $sidecarFile.FullName) -ErrorAction Stop}catch{}}
@@ -285,7 +319,8 @@ function Get-BoardWorkerLogIndex($Scope) {
             if (!$room) { $room=$Scope.Roots[$root] }
             if (!$room) { $room=$Scope.Work }
             if($sidecarCard -and $Scope.Roots[$sidecarCard.DirectoryName] -and $Scope.Roots[$sidecarCard.DirectoryName] -ne $room){$room='?'}
-            $state=Read-BoardWorkerState $Scope $root $card $cardPath $room $logs
+            # Without a listed exec-<id>.state.json there is no lifecycle state to read.
+            $state=if($sidecarFile){Read-BoardWorkerState $Scope $root $card $cardPath $room $logs $ProcessIndex $SnapshotAt}
             # Without validated metadata a cross-root path is not authority.
             if($sidecarCard -and $sidecarCard.DirectoryName -ne $root -and !$state){$room='?'}
             [pscustomobject]@{

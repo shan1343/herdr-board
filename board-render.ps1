@@ -81,7 +81,7 @@ function Format-BoardWorkerModelLabel($Worker){
     $effortShort=switch($effort){'minimal'{'min'};'low'{'low'};'medium'{'med'};'high'{'high'};'xhigh'{'xhigh'};'max'{'max'};'ultra'{'ult'};default{$null}}
     if($effortShort){"$alias $effortShort"}else{$alias}
 }
-function Format-BoardModelColored([string]$Model,[string]$Effort,[string]$Kind){
+function Format-BoardModelColored([string]$Model,[string]$Effort,[string]$Kind,[switch]$FullEffort){
     $esc=[char]27; $reset="$esc[0m"; $muted="$esc[90m"
     $m=Clean-BoardText $Model
     $ef=(Clean-BoardText $Effort).ToLowerInvariant()
@@ -95,7 +95,8 @@ function Format-BoardModelColored([string]$Model,[string]$Effort,[string]$Kind){
         '—'     {$muted}
         default {"$esc[37m"}
     }
-    $efShort=switch($ef){'minimal'{'min'};'low'{'low'};'medium'{'med'};'high'{'high'};'xhigh'{'xhigh'};'max'{'max'};'ultra'{'ult'};default{$null}}
+    $efShort=switch($ef){'persistent'{'persistent'};'minimal'{'min'};'low'{'low'};'medium'{'med'};'high'{'high'};'xhigh'{'xhigh'};'max'{'max'};'ultra'{'ult'};default{$null}}
+    if($FullEffort -and $efShort){$efShort=$ef}
     $efColor=switch($ef){
         'high'  {"$esc[33m"}
         'xhigh' {"$esc[31m"}
@@ -108,7 +109,7 @@ function Format-BoardModelColored([string]$Model,[string]$Effort,[string]$Kind){
 
 # Identity is separate from the card/run ID; never truncate it in an owner column.
 function Format-BoardTaskIdentity($Kind,[string]$Device,[switch]$Lead,[switch]$WorkerRun){
-    if($Lead){return '[Codex 하위 지휘]'}
+    if($Lead){return '[Codex Lead]'}
     switch($Kind){
         'codex' {
             if($Device -match '(?i)^(?:원격|remote)$'){return '[Codex · 원격]'}
@@ -117,23 +118,49 @@ function Format-BoardTaskIdentity($Kind,[string]$Device,[switch]$Lead,[switch]$W
             if($WorkerRun){return '[Codex · 로컬]'}
             return '[Codex · 기기?]'
         }
-        'agy' {return '[agy]'}
+        'agy' {return 'agy'}
         'claude' {return '[Claude]'}
         'you' {return '[You]'}
         default {return '[담당 미확인]'}
     }
 }
 
+function Format-BoardCompactIdentity([string]$Identity,[int]$Width,[switch]$Done){
+    if($Done){
+        if($Width -lt 85){
+            if($Identity -match '^\[Codex\s*·\s*(?:로컬|local)\]$'){ return 'Codex' }
+            if($Identity -match '^\[Codex\s*·\s*원격\]$'){ return 'Codex·원격' }
+            if($Identity -match '^\[Codex\s*·\s*([^\]]+)\]$'){ return "Codex·$($Matches[1].Trim())" }
+            if($Identity -match '^\[(agy|Claude|You)\]$'){ return $Matches[1] }
+        }
+        return $Identity
+    }
+    if($Width -lt 55){
+        if($Identity -match '^\[Codex\s*·\s*(?:로컬|local)\]$'){ return 'Codex' }
+        if($Identity -match '^\[Codex\s*·\s*원격\]$'){ return '원격' }
+        if($Identity -match '^\[(?:타방|다른 작업실)\s*·\s*([^\]]+)\]$'){ return $Matches[1].Trim() }
+        if($Identity -match '^\[(agy|Claude|You)\]$'){ return $Matches[1] }
+    }elseif($Width -lt 80){
+        if($Identity -match '^\[Codex\s*·\s*(?:로컬|local)\]$'){ return 'Codex·로컬' }
+        if($Identity -match '^\[(?:타방|다른 작업실)\s*·\s*([^\]]+)\]$'){ return $Matches[1].Trim() }
+    }
+    $Identity
+}
+
 # Both screens use the same display-cell layout for headers and task rows.
 function Get-BoardTaskColumns([int]$Width){
-    $separator=if($Width -ge 55){' | '}else{'|'}
+    $separator=if($Width -ge 44){' | '}else{'|'}
     $budget=[Math]::Max(5,$Width-4*$separator.Length)
     if($Width -ge 55){
-        $owner=if($Width -ge 95){20}else{16}
-        $model=if($Width -ge 95){12}else{11}
-        $state=if($Width -ge 95){14}else{7}
-        $elapsed=if($Width -ge 95){7}else{4}
+        $owner=if($Width -ge 115){20}elseif($Width -ge 80){16}else{14}
+        $model=if($Width -ge 115){11}else{10}
+        $state=if($Width -ge 115){12}else{7}
+        $elapsed=if($Width -ge 115){6}else{4}
         return [pscustomobject]@{Widths=@($owner,$model,[Math]::Max(5,$budget-$owner-$model-$state-$elapsed),$state,$elapsed);Separator=$separator}
+    }
+    if($Width -ge 44){
+        $owner=6; $model=8; $state=7; $elapsed=4
+        return [pscustomobject]@{Widths=@($owner,$model,[Math]::Max(4,$budget-$owner-$model-$state-$elapsed),$state,$elapsed);Separator=$separator}
     }
     $widths=@(4,1,1,1,1)
     if($budget -lt 8){$widths=@(1,1,1,1,1)}
@@ -166,19 +193,28 @@ function Format-BoardTaskLine([string]$State,[string]$Identity,$Task,[string]$Ti
     $id=Clean-BoardText $Task.Card
     if($Task.WorkerRun -and $id -and $title -match ('^'+[regex]::Escape($id)+'(?:\s*·\s*|\s+)')){$title=$title.Substring($Matches[0].Length)}
     if($id -and $Task.WorkerRun -and !$title.Contains($id)){$title+=" · $id"}
-    Format-BoardTaskCells @("$esc[38;2;218;196;139m$(Clean-BoardText $Identity)$reset",$modelColored,$title,$State,$Elapsed) $Width
+    $shownIdentity=Format-BoardCompactIdentity (Clean-BoardText $Identity) $Width
+    $statusText=$State -replace '\x1b\[[0-9;]*m',''
+    if($statusText -match '^working\b'){ $State="$esc[1;32m$statusText$reset" }
+    elseif($statusText -match '^(blocked\b|한도 도달)'){ $State="$esc[1;31m$statusText$reset" }
+    elseif($statusText -eq 'idle'){ $State="$esc[90m$statusText$reset" }
+    Format-BoardTaskCells @("$esc[38;2;218;196;139m$shownIdentity$reset",$modelColored,$title,$State,"$esc[36m$Elapsed$reset") $Width
 }
-function Format-BoardDoneLine([string]$Identity,[string]$Title,$CompletedAt,[string]$State,[int]$Width){
+function Format-BoardDoneLine([string]$Identity,[string]$Title,$CompletedAt,[string]$State,[int]$Width,[int]$OwnerWidth=0){
     $esc=[char]27; $reset="$esc[0m"; $muted="$esc[90m"
-    $sep=if($Width -ge 55){' | '}else{'|'}
+    $sep=if($Width -ge 40){' | '}else{'|'}
     $budget=[Math]::Max(5,$Width-2*$sep.Length)
-    $ownerW=if($Width -ge 95){18}elseif($Width -ge 55){16}else{[Math]::Min(10,[Math]::Max(4,[int]($budget/4)))}
+    $ownerW=if($Width -ge 95){18}elseif($Width -ge 85){16}elseif($Width -ge 40){10}else{[Math]::Min(8,[Math]::Max(4,[int]($budget/4)))}
+    if($OwnerWidth -gt 0 -and $OwnerWidth -lt $ownerW){$ownerW=$OwnerWidth}
     $timeW=5
     $titleW=[Math]::Max(4,$budget-$ownerW-$timeW)
     $timeStr=if($CompletedAt){try{([DateTimeOffset]$CompletedAt).ToLocalTime().ToString('HH:mm')}catch{'—'}}else{'—'}
     $cleanTitle=Clean-BoardText $Title
     if($State -eq 'failed'){$cleanTitle="$esc[31m[실패]$reset $cleanTitle"}
-    $c0=Fit-BoardLine "$esc[38;2;218;196;139m$(Clean-BoardText $Identity)$reset" $ownerW
+    if($State -eq 'ended'){$cleanTitle="[끝남(결과 모름)] $cleanTitle"}
+    if($State -eq 'stopped'){$cleanTitle="[중단] $cleanTitle"}
+    $shownIdentity=Format-BoardCompactIdentity (Clean-BoardText $Identity) $Width -Done
+    $c0=Fit-BoardLine "$esc[38;2;218;196;139m$shownIdentity$reset" $ownerW
     $c0+=' '*[Math]::Max(0,$ownerW-(Get-BoardTextWidth $c0))
     $c1=Fit-BoardLine $cleanTitle $titleW
     $c1+=' '*[Math]::Max(0,$titleW-(Get-BoardTextWidth $c1))
@@ -192,4 +228,24 @@ function Format-BoardBlockedLine([string]$CardLabel,[string]$Reason,[int]$Width)
     $why=Clean-BoardText $Reason
     $line=if($why){"$esc[1;31m[blocked]$reset $esc[1;33m$card$reset $esc[90m·$reset $esc[97m$why$reset"}else{"$esc[1;31m[blocked]$reset $esc[1;33m$card$reset"}
     Fit-BoardLine $line $Width
+}
+
+function Test-BoardWindowExhausted($Left,$ResetAt,[DateTimeOffset]$Now){
+    $null -ne $Left -and $Left -eq 0 -and (!$ResetAt -or $ResetAt -gt $Now)
+}
+function Format-BoardAccountWindow($Left,$ResetAt,$Observed,[DateTimeOffset]$Now,[switch]$ShowClock){
+    if($ResetAt -and $ResetAt -le $Now){return '갱신 대기'}
+    if($null -eq $Left -or $Left -lt 0 -or $Left -gt 100){return '—'}
+    $esc=[char]27
+    $color=if($Left -ge 50){'32'}elseif($Left -ge 20){'33'}else{'1;31'}
+    $value="$esc[${color}m$Left%$esc[0m"
+    if($ResetAt){
+        $minutes=[int][Math]::Ceiling(($ResetAt-$Now).TotalMinutes)
+        $hours=[int][Math]::Floor($minutes/60)
+        $remaining=if($hours -ge 24){"$([Math]::Floor($hours/24))d$($hours%24)h"}
+            elseif($hours){"${hours}h$($minutes%60)m"}else{"${minutes}m"}
+        if($ShowClock){$remaining+="·$($ResetAt.ToLocalTime().ToString('HH:mm'))"}
+        $value+=" ($remaining)"
+    }
+    $value
 }
